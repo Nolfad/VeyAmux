@@ -15,9 +15,12 @@
     let ws = null;
     // where the page is and how its capture goes, for VeyAmux's log and window (no ids, no query strings)
     let captureState = "starting";
+    let padMessages = 0, padPolls = 0, direct = false;   // (for the log: does the page ask for the controller at all)
     const sendState = () => {
         if (!ws || ws.readyState !== 1) return;
-        ws.send(JSON.stringify({state: {url: location.host + location.pathname, title: document.title || "", capture: captureState}}));
+        ws.send(JSON.stringify({state: {url: location.host + location.pathname, title: document.title || "", capture: captureState,
+            focus: document.hasFocus(), visible: document.visibilityState, padMessages: padMessages, padPolls: padPolls,
+            direct}}));
     };
     let lastPlace = "";
     setInterval(() => { const p = location.host + location.pathname + "|" + document.title; if (p !== lastPlace) { lastPlace = p; sendState(); } }, 2000);
@@ -60,7 +63,7 @@
     // ---- the virtual gamepad (standard mapping), fed by VeyAmux
     const buttons = Array.from({length: 17}, () => ({pressed: false, touched: false, value: 0}));
     const pad = {
-        id: "Xbox 360 Controller (XInput STANDARD GAMEPAD)", index: 0, connected: true, mapping: "standard",
+        id: "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)", index: 0, connected: true, mapping: "standard",
         timestamp: performance.now(), axes: [0, 0, 0, 0], buttons,
         vibrationActuator: {
             type: "dual-rumble", effects: ["dual-rumble", "trigger-rumble"],
@@ -75,7 +78,8 @@
         hapticActuators: [],
     };
     const pads = [pad, null, null, null];
-    try { Object.defineProperty(Navigator.prototype, "getGamepads", {value: function () { return pads; }, configurable: true}); } catch (e) {}
+    try { Object.defineProperty(Navigator.prototype, "getGamepads", {value: function () { ++padPolls; return pads; }, configurable: true}); } catch (e) {}
+    setInterval(() => { if (padMessages || padPolls) sendState(); }, 30000);
     // PlayStation bits from VeyAmux (RemotePlay.h's Button) -> standard mapping indices
     const MAP = [[0, 0], [1, 1], [2, 2], [3, 3], [8, 4], [9, 5], [13, 8], [12, 9], [10, 10], [11, 11], [6, 12], [7, 13], [4, 14], [5, 15], [15, 16]];
     let announced = false;
@@ -83,17 +87,42 @@
         let m;
         try { m = JSON.parse(text); } catch (e) { return; }
         if (!m.pad) return;
+        ++padMessages;
         const [bits, lx, ly, rx, ry, lt, rt] = m.pad;
         for (const [bit, i] of MAP) { const on = (bits >>> bit) & 1; buttons[i].pressed = buttons[i].touched = !!on; buttons[i].value = on; }
         buttons[6].value = lt; buttons[6].pressed = buttons[6].touched = lt > 0.1;
         buttons[7].value = rt; buttons[7].pressed = buttons[7].touched = rt > 0.1;
         pad.axes[0] = lx; pad.axes[1] = ly; pad.axes[2] = rx; pad.axes[3] = ry;
         pad.timestamp = performance.now();
-        if (!announced) {
-            announced = true;
-            const ev = new Event("gamepadconnected");
-            ev.gamepad = pad;
-            window.dispatchEvent(ev);
+        if (!announced) announce();
+        sendDirect();
+    };
+    const announce = () => {
+        announced = true;
+        const ev = new Event("gamepadconnected");
+        ev.gamepad = pad;
+        window.dispatchEvent(ev);
+    };
+    // (the page learns of the controller at once, not at its first button)
+    window.addEventListener("load", () => setTimeout(() => { if (!announced) announce(); }, 1500), {once: true});
+
+    // In a game: straight into xCloud's input channel (exposed by Better xCloud, as its own mouse-and-keyboard
+    // controller does), xCloud's own polling of the controller off. Before a game (the menus) the page polls the
+    // virtual gamepad above.
+    const sendDirect = () => {
+        const bx = window.BX_EXPOSED, ch = bx && bx.inputChannel;
+        if (!ch || typeof ch.sendGamepadInput !== "function") { if (direct && bx) bx.disableGamepadPolling = false; direct = false; return; }
+        const b = (i) => buttons[i].value;
+        const state = {GamepadIndex: 0, A: b(0), B: b(1), X: b(2), Y: b(3), LeftShoulder: b(4), RightShoulder: b(5),
+            LeftTrigger: b(6), RightTrigger: b(7), View: b(8), Menu: b(9), LeftThumb: b(10), RightThumb: b(11),
+            DPadUp: b(12), DPadDown: b(13), DPadLeft: b(14), DPadRight: b(15), Nexus: b(16),
+            LeftThumbXAxis: pad.axes[0], LeftThumbYAxis: -pad.axes[1], RightThumbXAxis: pad.axes[2], RightThumbYAxis: -pad.axes[3],
+            PhysicalPhysicality: 0, VirtualPhysicality: 0, Dirty: true, Virtual: false};
+        try {
+            ch.sendGamepadInput(performance.now(), [state]);
+            if (!direct) { direct = true; bx.disableGamepadPolling = true; sendState(); }
+        } catch (e) {
+            if (direct) { direct = false; bx.disableGamepadPolling = false; sendState(); }
         }
     };
 

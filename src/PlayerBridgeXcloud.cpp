@@ -144,7 +144,9 @@ void PlayerBridge::xcWatchPage() {
             }
             const QJsonObject st = o.value("state").toObject();
             const QString url = st.value("url").toString(), capture = st.value("capture").toString();
-            qInfo("xcloud: page %s \"%s\", capture %s", qPrintable(url), qPrintable(st.value("title").toString().left(120)), qPrintable(capture));
+            qInfo("xcloud: page %s \"%s\", capture %s, focus %d %s, controller: %d messages, %d polls by the page, direct %d",
+                  qPrintable(url), qPrintable(st.value("title").toString().left(120)), qPrintable(capture), st.value("focus").toBool(),
+                  qPrintable(st.value("visible").toString()), st.value("padMessages").toInt(), st.value("padPolls").toInt(), st.value("direct").toBool());
             if (xcState_ == "signIn") return;   // (the sign-in window: only logged)
             if (url.startsWith("login.") || url.contains("/auth/") || url.startsWith("account."))
                 xcSet(xcState_, L("Xbox asks for a sign-in: press \"Sign in\" first, then Play again",

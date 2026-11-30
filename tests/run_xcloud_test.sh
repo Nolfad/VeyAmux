@@ -12,6 +12,7 @@ trap 'kill $HS $CH 2>/dev/null; rm -rf "$W"' EXIT
 mkdir -p "$W/site/play" "$W/ext"
 cat > "$W/site/play/index.html" <<'HTML'
 <html><body style="margin:0"><canvas id=c width=1920 height=1080></canvas><script>
+let sent=0;window.BX_EXPOSED={inputChannel:{sendGamepadInput(t,list){const g=list[0];if(sent++%20==0)fetch('/direct?a='+g.A+'&ly='+g.LeftThumbYAxis+'&lt='+g.LeftTrigger).catch(()=>{})}}};
 const c=document.getElementById('c').getContext('2d');let n=0;
 setInterval(()=>{c.fillStyle='hsl('+(n++%360)+',70%,50%)';c.fillRect(0,0,1920,1080);const g=navigator.getGamepads()[0];
  if(n%30==0&&g)fetch('/pad?a='+g.buttons[0].pressed+'&lx='+g.axes[0]+'&lt='+g.buttons[6].value).catch(()=>{})},16);
@@ -53,6 +54,7 @@ if ! echo "$RES" | grep -q "connected 1"; then
     echo "skipped: $("$CHROME" --version 2>/dev/null) did not load the extension"; exit 0
 fi
 grep -q "a=true&lx=0.5&lt=0.75" "$W/http.log" || { echo "FAIL: the page did not see the virtual gamepad"; exit 1; }
+grep -q "direct?a=1&ly=0.25&lt=0.75" "$W/http.log" || { echo "FAIL: nothing went into xCloud's input channel"; exit 1; }
 echo "$RES" | grep -q "1920x1080" || { echo "FAIL: wrong picture size"; exit 1; }
 echo "$RES" | awk '{ if ($NF < 1000) exit 1 }' || { echo "FAIL: no sound"; exit 1; }
 echo "all ok"
