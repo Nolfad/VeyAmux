@@ -33,7 +33,7 @@ printf 'upstream newer README\n' > "$upstream/README.md"
 printf 'release 2.2.3\n' > "$upstream/RELEASE_NOTES.md"
 printf 'upstream newer workflow\n' > "$upstream/.github/workflows/appimage.yml"
 git -C "$upstream" add .; commit "$upstream" release
-sync() { (cd "$fork" && UPSTREAM_URL="$upstream" bash scripts/sync-upstream.sh); }
+sync() { (cd "$fork" && env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY UPSTREAM_URL="$upstream" bash scripts/sync-upstream.sh); }
 sync | tee "$fixture/result"
 grep -q '^updated=true$' "$fixture/result"
 grep -q '^tag=v2.2.3-nvidia-sync\.' "$fixture/result"
