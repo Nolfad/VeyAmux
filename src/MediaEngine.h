@@ -6,6 +6,7 @@
 #include <array>
 #include "CaptureSource.h"
 #include "EnhanceChain.h"
+#include "Subtitles.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,8 @@ struct MediaInfo {
     bool hwDecode = false;
 };
 
+struct AudioTrack { int index = -1; std::string lang, title, codec, layout; int channels = 0; bool isDefault = false; };
+
 struct EngineStats {
     double processMs = 0;      // GPU chain time (upload + passes + readback) of the last frame
     uint64_t rendered = 0;
@@ -60,6 +63,8 @@ public:
         // swaps it with a frame it no longer needs, so the capture thread gets an already allocated buffer back (no new
         // allocation and page faults for every picture: 12 MB per 4K NV12 frame).
         std::function<void(RawFrame&)> onLiveFrame;
+        // the card is about to be reopened: drop every capture buffer not yet drawn (capture thread)
+        std::function<void()> onReleaseLive;
         // Audio as heard (48 kHz stereo s16, before volume), with the time its first sample plays. Recording tap.
         std::function<void(const int16_t*, int frames, std::chrono::steady_clock::time_point)> onAudio;
     };
@@ -71,7 +76,8 @@ public:
     // rawToGpu: the pictures go to onLiveFrame as NV12 / P010 / RGBA, paced by the clock, and are processed in the
     // window's own Vulkan frame (no conversion to RGB on the CPU and no read-back), like a capture card. Only for
     // files it suits (square pixels, not HLG); isRawLive() tells whether it is used.
-    bool open(const std::string& path, std::string& error, bool rawToGpu = false);
+    // httpHeaders: sent with every request of a network stream ("Name: value\r\n" lines; a media server's token)
+    bool open(const std::string& path, std::string& error, bool rawToGpu = false, const std::string& httpHeaders = {});
     void close();
     bool isOpen() const { return fmt_ != nullptr || live_.load(); }
     bool isLive() const { return live_.load(); }
@@ -79,6 +85,18 @@ public:
     bool openCapture(const std::string& devicePath, const CaptureMode& mode, const std::string& audioSource,
                      std::string& error, bool rawToGpu = false);
     bool isRawLive() const { return rawLive_.load(); }
+    // MJPEG cards: how the pictures are decoded (0 automatic: the graphics card when it can, 1 graphics card, 2 CPU);
+    // takes effect on the next openCapture
+    void setMjpegDecode(int mode) { mjpegDecode_ = mode; }
+    struct CaptureStats {
+        uint64_t delivered = 0, corrupt = 0;   // pictures from the card since it was opened, and broken ones
+        std::string decodePath;                 // MJPEG: "GPU (VA-API)", "GPU (NVDEC)", "CPU"; empty otherwise
+        double decodeMs = 0;                    // MJPEG: average decode time per picture
+        double copyMs = 0;                      // MJPEG on the graphics card: of that, fetching the picture
+    };
+    CaptureStats captureStats() const;
+    // gaps (ms) between the card's pictures since the last call (see CaptureSource::takeArrivals)
+    std::vector<double> takeCaptureArrivals();
     // Live capture only: what the signal actually carries (content frame rate, estimated rendering resolution).
     ContentProbe::Result liveContent() const { return live_.load() && cap_ ? cap_->content() : ContentProbe::Result{}; }
     const MediaInfo& info() const { return info_; }
@@ -94,6 +112,8 @@ public:
     void setAudioSink(const std::string& sink) { { std::lock_guard l(sinkM_); sink_ = sink; } ++sinkGen_; }
     // Even out loud and quiet passages (slow automatic gain with a peak limiter), applied to what you hear only.
     void setNormalize(bool on) { normalize_ = on; }
+    // films with 5.1 / 7.1 sound: played as 5.1 (else mixed down to stereo). Taken at the next sound block.
+    void setSurround(bool on) { surround_ = on; }
     // Audio offset in ms, positive = sound later than the picture. Files: -300..+300 (the picture is moved against the
     // audio clock). Capture: 0..+300 (sound is held back; live audio cannot be played earlier than it arrives).
     void setAudioDelay(int ms) { audioDelayMs_ = std::clamp(ms, -300, 300); }
@@ -186,9 +206,10 @@ private:
     std::atomic<bool> vrrPacing_{false};     // live: space the game's pictures evenly (VRR display)
     // Frame pacing repair (FramePacingRepair.h): a game locked to 30 fps often shows its pictures 17/50 ms apart
     // instead of 33/33; frame generation (Lossless Scaling above all, which works at the moment of presenting)
-    // keeps that judder. With it on, every new picture is handed on at its place on an even grid, one capture
-    // refresh later than the grid line so no picture is due before it arrived (costs that one refresh of delay).
+    // keeps that judder. With it on, every new picture is handed on at its place on an even grid, held just long
+    // enough that every recent picture was ready by then (pacingHoldMs: about half a refresh plus the decode time).
     std::atomic<bool> pacingRepair_{false};
+    std::atomic<double> pacingHold_{0.0};
     std::atomic<bool> pacingReset_{true};
     std::thread pacer_;
     std::mutex pace_m_; std::condition_variable pace_cv_;
@@ -198,9 +219,28 @@ private:
     std::atomic<uint64_t> pacedRepaired_{0}, pacedTotal_{0};
     void pacerLoop();
 public:
+    // The FSR 4 add-on's folder for this engine's own enhancement chain (the path without the window's Vulkan device)
+    void setFsr4Dir(const std::string& dir);
+    // a file's subtitles (Subtitles.h): its tracks, added files, the one shown
+    Subtitles& subtitles() { return subs_; }
+    // a file's sound tracks; the one to play: set before open() (a stream index, -1: FFmpeg's best one)
+    std::vector<AudioTrack> audioTracks() const { std::lock_guard l(tracksM_); return audioTracks_; }
+    int audioTrack() const { return aIndex_; }
+    void setPreferredAudio(int index) { preferredAudio_ = index; }
+    void setPreferredAudioLanguage(const std::string& lang) { preferredAudioLang_ = lang; }   // "dan", "eng": when no index
     // live: share of new pictures the pacing repair moved (last few seconds), -1 when it is off
     double pacingRepairShare();
+    double pacingHoldMs() const { return pacingHold_.load(); }   // the delay the even rhythm costs now
 private:
+    std::mutex fsr4M_;
+    std::string fsr4Dir_;
+    Subtitles subs_;
+    mutable std::mutex tracksM_;
+    std::vector<AudioTrack> audioTracks_;
+    int preferredAudio_ = -1;
+    std::string preferredAudioLang_;
+    std::atomic<int> mjpegDecode_{0};
+    mutable std::mutex capM_;      // cap_ against captureStats()/takeCaptureArrivals() from the UI thread
     std::string capAudioSource_;
     std::string capPath_;          // for reconnecting after the card drops out or stalls on a signal change
     CaptureMode capMode_{};
@@ -221,6 +261,7 @@ private:
     std::string sink_;
     std::atomic<int> sinkGen_{0};
     std::atomic<bool> normalize_{false};
+    std::atomic<bool> surround_{false};
     std::string sinkName() { std::lock_guard l(sinkM_); return sink_; }
     std::atomic<int> audioDelayMs_{0};
     std::mutex gate_m_; std::condition_variable gate_cv_;   // wakes threads on pause/resume/seek/quit

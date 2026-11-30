@@ -38,8 +38,15 @@ if ! "${bot[@]}" merge --no-ff --no-commit "$incoming"; then
     git rev-parse -q --verify MERGE_HEAD >/dev/null || fail 'Git could not start a merge.'
 fi
 
-# The fork maintains its own short README. Upstream documentation remains available there by link.
-git restore --source="$base" --staged --worktree -- README.md
+# The fork owns its AppImage publishing pipeline and its short README; upstream
+# docs remain linked there. Neither should produce routine version-bump conflicts.
+git restore --source="$base" --staged --worktree -- README.md .github/workflows/appimage.yml
+
+# Release notes describe the incoming upstream release, not the fork-only notes
+# from the previous build. Preserve the upstream text on a documentation conflict.
+if [[ -n $(git ls-files -u -- RELEASE_NOTES.md) ]]; then
+    git restore --source="$incoming" --staged --worktree -- RELEASE_NOTES.md
+fi
 
 # Upstream stamps a numeric version in main.cpp; the fork stamps the release at build time.
 # Ignore just an upstream literal version bump, then let Git merge all other edits normally.
@@ -62,7 +69,11 @@ $conflicts"
 
 # A change to publication permissions or the fork's update channel needs human review.
 protected=(.github/workflows .github/actions scripts/sync-upstream.sh scripts/build-appimage.sh
-           src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridgeUpdate.cpp packaging/veyamux.metainfo.xml)
+           src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridgeUpdate.cpp)
+# AppStream release-history updates are expected; the homepage must stay the fork.
+if ! grep -Fq '<url type="homepage">https://github.com/Nolfad/VeyAmux</url>' packaging/veyamux.metainfo.xml; then
+    fail 'Manual review required: the AppStream homepage changed.'
+fi
 changed=$(git diff --cached --name-only "$base" -- "${protected[@]}")
 [[ -z $changed ]] || fail "Manual review required for CI, publishing or update-channel changes:
 $changed"

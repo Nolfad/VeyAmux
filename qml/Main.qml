@@ -21,7 +21,8 @@ Window {
     readonly property real screenMm: Screen.pixelDensity > 0 ? Screen.width * Screen.devicePixelRatio / Screen.pixelDensity : 1000
     readonly property bool compactMenu: handheld || Qt.application.arguments.indexOf("--compact-menu") >= 0 || screenMm < 260 || width < 1000
     property bool panelOpen: startPanel
-    onPanelOpenChanged: if (panelOpen) player.demoRelease()   // the demo stops swimming while the menu is open
+    // the demo stops swimming and a game stands still while the menu is open
+    onPanelOpenChanged: { if (panelOpen) player.demoRelease(); player.retroPause(panelOpen) }
     Binding { target: player; property: "meterWanted"; value: win.panelOpen }   // the spectrum is only updated while it shows
     property bool controlsShown: true
     property bool scrubbing: false
@@ -35,9 +36,14 @@ Window {
         return (h > 0 ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (s < 10 ? "0" : "") + s
     }
     function wake() { controlsShown = true; hideTimer.restart() }
+    // gamescope: VeyAmux hides the pointer itself there, all but invisibly (see PlayerBridge::setPointerHidden)
+    // the Media / Games page a video or game was started from (it comes back when that is closed)
+    property string returnTo: ""
+    readonly property bool pointerHidden: !controlsShown && fs && player.hasMedia
+    onPointerHiddenChanged: player.setPointerHidden(pointerHidden)
     readonly property var scales: [1.0, 1.5, 2.0, 3.0]
 
-    Timer { id: hideTimer; interval: 2600; onTriggered: if (player.playing && !panelOpen && !scrubbing && !keepControls) controlsShown = false }
+    Timer { id: hideTimer; interval: 2600; onTriggered: if (player.playing && !panelOpen && !scrubbing && !keepControls && !trackPopup.visible) controlsShown = false }
 
     // ------------------------------------------------------------- video surface
     // HDR output: the whole window is drawn into an FP16 layer and converted to scRGB light for the HDR swapchain
@@ -86,6 +92,12 @@ Window {
             Text { font.family: Theme.headFont; font.capitalization: Theme.headCaps ? Font.AllUppercase : Font.MixedCase; text: "VeyAmux"; color: Theme.heading
                 font.pixelSize: 26 * Theme.headScale * startCol.k; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
             Text { font.family: Theme.font; text: player.appVersion; color: Theme.dim; font.pixelSize: 13 * startCol.k; anchors.verticalCenter: parent.verticalCenter }
+            Rectangle {   // VeyAmux Debug
+                visible: player.debugBuild
+                anchors.verticalCenter: parent.verticalCenter
+                width: dbgStart.implicitWidth + 16 * startCol.k; height: 22 * startCol.k; radius: 11 * startCol.k * Theme.round; color: Theme.warn
+                Text { id: dbgStart; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 12 * startCol.k; font.weight: Font.Bold; color: "#1a1020"; text: "DEBUG" }
+            }
         }
         Row {
             anchors { right: parent.right; top: parent.top; rightMargin: 24 * startCol.k; topMargin: 22 * startCol.k }
@@ -132,8 +144,9 @@ Window {
                 Repeater {
                     model: [
                         { icon: "icons/capture.svg", title: "startCapture", sub: "startCaptureSub", act: 0 },
-                        { icon: "icons/gamepad.svg", title: "startPs", sub: "startPsSub", act: 1 },
-                        { icon: "icons/folder.svg", title: "startFile", sub: "startFileSub", act: 2 }
+                        { icon: "icons/gamepad.svg", title: "startRemote", sub: "startRemoteSub", act: 1 },
+                        { icon: "icons/joystick.svg", title: "startGames", sub: "startGamesSub", act: 3 },
+                        { icon: "icons/tv.svg", title: "startMedia", sub: "startMediaSub", act: 2 }
                     ]
                     delegate: Rectangle {
                         required property var modelData
@@ -154,7 +167,38 @@ Window {
                                 font.pixelSize: 13 * startCol.k; maximumLineCount: 2 }
                         }
                         MouseArea { id: srcMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: modelData.act === 0 ? capDlg.openDialog() : modelData.act === 1 ? psDlg.openDialog() : player.openDialog() }
+                            onClicked: modelData.act === 0 ? capDlg.openDialog() : modelData.act === 1 ? psDlg.openDialog() : lib.openPage(modelData.act === 2 ? "media" : "games") }
+                    }
+                }
+            }
+            // continue playing: the last games (with "Continue" from where they were quit)
+            Column {
+                visible: games.recentGames.length > 0
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 8 * startCol.k
+                Text { font.family: Theme.font; anchors.horizontalCenter: parent.horizontalCenter; text: t("startRecent"); color: Theme.label
+                    font.pixelSize: 15 * startCol.k; font.weight: Font.DemiBold }
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 12 * startCol.k
+                    Repeater {
+                        model: games.recentGames.slice(0, Math.max(1, Math.min(6, Math.floor((win.width - 80) / (150 * startCol.k)))))
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: 138 * startCol.k; height: 92 * startCol.k; radius: 12 * Theme.round
+                            color: rgMa.containsMouse ? Theme.surfaceHover : Theme.surface; clip: true
+                            border.width: Math.max(1, Theme.edge); border.color: rgMa.containsMouse ? Theme.accentLine : Theme.border
+                            Image { id: rgImg; anchors { fill: parent; margins: 6 * startCol.k; bottomMargin: 26 * startCol.k }
+                                source: modelData.image || ""; fillMode: Image.PreserveAspectFit; asynchronous: true
+                                sourceSize: Qt.size(240, 160) }
+                            Image { visible: rgImg.status !== Image.Ready; anchors.centerIn: rgImg; source: "icons/joystick.svg"; width: 26 * startCol.k; height: width
+                                sourceSize: Qt.size(52, 52); opacity: 0.5 }
+                            Text { anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 6 * startCol.k }
+                                font.family: Theme.font; font.pixelSize: 12 * startCol.k; color: Theme.heading; elide: Text.ElideRight
+                                horizontalAlignment: Text.AlignHCenter; text: (modelData.canResume ? "▶ " : "") + modelData.title }
+                            MouseArea { id: rgMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: { win.returnTo = "games"; games.play(modelData.key, modelData.canResume) } }
+                        }
                     }
                 }
             }
@@ -255,12 +299,22 @@ Window {
         cursorShape: player.demoActive && pressed ? Qt.ClosedHandCursor : (win.controlsShown || !win.fs) ? Qt.ArrowCursor : Qt.BlankCursor
         onPressed: (m) => { lx = m.x; ly = m.y }
         onPositionChanged: (m) => {
+            if (player.syntheticMove()) return   // gamescope keep-alive, not the user
             wake()
             if (pressed && player.demoActive) { player.demoLook(m.x - lx, m.y - ly); lx = m.x; ly = m.y }
         }
         // a tap on a touchscreen (Steam Deck) only shows the controls with the menu button; a mouse click pauses
-        onClicked: (m) => { if (!player.demoActive && m.source === Qt.MouseEventNotSynthesized) player.togglePlay(); wake() }
-        onDoubleClicked: (m) => { if (!player.demoActive && m.source === Qt.MouseEventNotSynthesized) player.togglePlay(); win.visibility = fs ? Window.Windowed : Window.FullScreen }
+        // (System -> Click and touch: pause, only the controls, or nothing)
+        onClicked: (m) => {
+            if (player.clickAction === 2) return
+            if (player.clickAction === 0 && !player.demoActive && !player.retroActive && m.source === Qt.MouseEventNotSynthesized) player.togglePlay()
+            wake()
+        }
+        onDoubleClicked: (m) => {
+            if (player.clickAction === 2) return
+            if (player.clickAction === 0 && !player.demoActive && !player.retroActive && m.source === Qt.MouseEventNotSynthesized) player.togglePlay()
+            win.visibility = fs ? Window.Windowed : Window.FullScreen
+        }
     }
 
     // demo scene: how to swim (while the controls are shown)
@@ -294,6 +348,20 @@ Window {
         width: Math.min(parent.width - 40, noticeText.implicitWidth + 32); height: 36; radius: 18 * Theme.round; color: player.hdrOutputActive ? Qt.rgba(Theme.toast.r, Theme.toast.g, Theme.toast.b, 1) : Theme.toast
         border.color: Theme.okLine
         Text { font.family: Theme.font; id: noticeText; anchors.centerIn: parent; text: player.notice; color: Theme.ok; font.pixelSize: 13; elide: Text.ElideRight; width: parent.width - 28; horizontalAlignment: Text.AlignHCenter }
+    }
+
+    // VeyAmux Debug: the benchmark runs with the menu closed; its progress and a stop button
+    Rectangle {
+        visible: player.benchRunning
+        anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter; bottomMargin: 90 }
+        width: Math.min(parent.width - 40, benchRow.implicitWidth + 32); height: 44; radius: 22 * Theme.round; color: Theme.toast
+        border.color: Theme.warn
+        Row {
+            id: benchRow; anchors.centerIn: parent; spacing: 14
+            Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; text: player.benchText; color: Theme.text; font.pixelSize: 14 }
+            Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; text: t("dbgBenchStop"); color: Theme.warn; font.pixelSize: 14; font.weight: Font.Bold
+                MouseArea { anchors { fill: parent; margins: -8 } cursorShape: Qt.PointingHandCursor; onClicked: player.stopBenchmark() } }
+        }
     }
 
     // frame-time overlay (F3)
@@ -364,6 +432,160 @@ Window {
         Text { font.family: Theme.font; x: 22; y: 40; text: player.mediaInfo; color: Theme.label; font.pixelSize: 12 }
     }
 
+    // ------------------------------------------------------------- paused: a clear sign in the middle (issue #3)
+    Rectangle {
+        visible: player.hasMedia && !player.playing && !player.retroActive && !player.demoActive && !win.panelOpen
+        anchors.centerIn: parent
+        width: 120; height: 120; radius: 60
+        color: "#99000000"; border.color: "#55ffffff"; border.width: 2
+        Image { anchors.centerIn: parent; source: "icons/pause.svg"; width: 56; height: 56; sourceSize: Qt.size(112, 112) }
+        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { player.togglePlay(); wake() } }
+    }
+
+    // ------------------------------------------------------------- subtitles
+    // text lines at the bottom (above the controls while they show), or a picture subtitle (Blu-ray / DVD) at its own
+    // place on the video, which fits the window by its aspect
+    Item {
+        id: subs
+        visible: player.hasMedia && !player.live
+        anchors.fill: parent
+        readonly property real vw: Math.min(width, height * player.subtitleAspect)
+        readonly property real vh: vw / player.subtitleAspect
+        readonly property real vx: (width - vw) / 2
+        readonly property real vy: (height - vh) / 2
+        Image {
+            visible: player.subtitleImage !== ""
+            source: player.subtitleImage
+            cache: false
+            smooth: true
+            x: subs.vx + player.subtitleBox.x * subs.vw; y: subs.vy + player.subtitleBox.y * subs.vh
+            width: player.subtitleBox.width * subs.vw; height: player.subtitleBox.height * subs.vh
+        }
+        Text {
+            visible: player.subtitleText !== ""
+            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom
+                      bottomMargin: Math.max(parent.height * 0.06, controlsShown ? bottomBar.height + 8 : 0) }
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 200 } }
+            width: parent.width * 0.86
+            horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+            text: player.subtitleText
+            color: "white"; style: Text.Outline; styleColor: "#e0000000"
+            font.pixelSize: Math.max(14, parent.height * 0.045 * [0.75, 1, 1.3, 1.6][player.subtitleSize]); font.weight: Font.DemiBold
+            textFormat: Text.PlainText
+        }
+    }
+
+    // ------------------------------------------------------------- a film or episode from Jellyfin / Plex: skip the
+    // intro or the credits, and the next episode (by itself 10 s after the end or into the credits). A on the
+    // controller takes the button shown.
+    Item {
+        id: mediaPrompt
+        z: 60
+        visible: player.hasMedia && media.playingFromLibrary && (showSkip || showNext)
+        readonly property bool showSkip: !showNext && seg !== null
+        anchors { right: parent.right; bottom: parent.bottom; rightMargin: 28; bottomMargin: (controlsShown ? bottomBar.height : 0) + 24 }
+        width: showNext ? nextCard.width : skipBtn.width; height: showNext ? nextCard.height : skipBtn.height
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: 200 } }
+        // the segment the video is in ({kind, start, end}), or null
+        readonly property var seg: {
+            const p = player.position, s = media.segments
+            for (let i = 0; i < s.length; ++i) if (p >= s[i].start && p < s[i].end - 1) return s[i]
+            return null
+        }
+        property bool ended: false
+        property bool dismissed: false        // "not now" for this video
+        property int countdown: 10
+        readonly property bool showNext: media.nextTitle !== "" && !dismissed
+                                         && (ended || (seg !== null && seg.kind === "credits") || (player.duration > 0 && player.duration - player.position < 25 && !media.segments.some(s => s.kind === "credits")))
+        onShowNextChanged: { countdown = 10; if (showNext) nextTimer.restart(); else nextTimer.stop() }
+        Connections { target: media; function onPlaybackChanged() { mediaPrompt.ended = false; mediaPrompt.dismissed = false } }
+        Timer { id: nextTimer; interval: 1000; repeat: true
+            onTriggered: { if (--mediaPrompt.countdown <= 0) { stop(); media.playNext() } } }
+        function activate() { if (showNext) media.playNext(); else if (showSkip) player.seek(seg.end) }
+        Connections { target: gamepad; function onFreeButton(name) { if (name === "a" && mediaPrompt.visible && !win.panelOpen && !lib.visible) mediaPrompt.activate() } }
+
+        Rectangle {
+            id: skipBtn
+            visible: mediaPrompt.showSkip
+            anchors.right: parent.right; anchors.bottom: parent.bottom
+            width: skipText.implicitWidth + 48; height: 48; radius: 12 * Theme.round
+            gradient: Theme.sunset
+            Text { id: skipText; anchors.centerIn: parent; font.family: Theme.font; font.pixelSize: 17; font.weight: Font.DemiBold; color: "white"
+                text: mediaPrompt.seg && mediaPrompt.seg.kind === "credits" ? t("skipCredits") : t("skipIntro") }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: mediaPrompt.activate() }
+        }
+        Rectangle {
+            id: nextCard
+            visible: mediaPrompt.showNext
+            anchors.right: parent.right; anchors.bottom: parent.bottom
+            width: 380; height: nextCol.implicitHeight + 32; radius: 14 * Theme.round
+            color: Theme.toast; border.color: Theme.accentLine; border.width: Math.max(1, Theme.edge)
+            Column {
+                id: nextCol
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+                spacing: 10
+                Text { font.family: Theme.font; font.pixelSize: 13; color: Theme.label; text: t("nextEpisodeIn").replace("%1", mediaPrompt.countdown) }
+                Text { width: parent.width; elide: Text.ElideRight; font.family: Theme.font; font.pixelSize: 17; font.weight: Font.DemiBold
+                    color: Theme.heading; text: media.nextTitle }
+                Row {
+                    spacing: 8
+                    Rectangle { width: playNow.implicitWidth + 32; height: 38; radius: 10 * Theme.round; gradient: Theme.sunset
+                        Text { id: playNow; anchors.centerIn: parent; font.family: Theme.font; font.pixelSize: 14; font.weight: Font.DemiBold; color: "white"; text: t("nextEpisodeNow") }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: media.playNext() } }
+                    Rectangle { width: notNow.implicitWidth + 32; height: 38; radius: 10 * Theme.round; color: Theme.surface; border.color: Theme.border
+                        Text { id: notNow; anchors.centerIn: parent; font.family: Theme.font; font.pixelSize: 14; color: Theme.text; text: t("nextEpisodeCancel") }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: { mediaPrompt.dismissed = true; nextTimer.stop(); if (mediaPrompt.ended) media.stopPlayback() } } }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- sound track / subtitle list (bottom bar buttons)
+    Rectangle {
+        id: trackPopup
+        property string kind: "audio"
+        property Item anchorItem: null
+        function toggle(k, it) {
+            if (visible && kind === k) { visible = false; return }
+            kind = k; anchorItem = it; visible = true; wake()
+        }
+        readonly property var rows: kind === "audio" ? player.audioTracks
+                                    : [{ id: -1, name: t("subsOff") }].concat(player.subtitleTracks)
+        readonly property int current: kind === "audio" ? player.audioTrack : player.subtitleTrack
+        visible: false
+        z: 20
+        width: Math.min(420, Math.max(220, popCol.implicitWidth + 16))
+        height: popCol.implicitHeight + 16
+        radius: 12 * Theme.round; color: Theme.surfaceDeep; border.color: Theme.border
+        x: anchorItem ? Math.max(8, Math.min(parent.width - width - 8, anchorItem.mapToItem(parent, 0, 0).x)) : 0
+        y: anchorItem ? anchorItem.mapToItem(parent, 0, 0).y - height - 10 : 0
+        Connections { target: player; function onMediaChanged() { if (!player.hasMedia) trackPopup.visible = false } }
+        Column {
+            id: popCol
+            x: 8; y: 8
+            Text { font.family: Theme.font; text: t(trackPopup.kind === "audio" ? "soundTrack" : "subtitles"); color: Theme.label
+                font.pixelSize: 12; leftPadding: 10; bottomPadding: 4 }
+            Repeater {
+                model: trackPopup.rows
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool sel: modelData.id === trackPopup.current
+                    width: Math.max(popCol.width, rowText.implicitWidth + 40); height: 36; radius: 8 * Theme.round
+                    color: sel ? Theme.accentSoft : (rm.containsMouse ? Theme.surfaceHover : "transparent")
+                    Text { visible: sel; font.family: Theme.font; anchors { left: parent.left; leftMargin: 10; verticalCenter: parent.verticalCenter }
+                        text: "✓"; color: Theme.heading; font.pixelSize: 14 }
+                    Text { id: rowText; font.family: Theme.font; anchors { left: parent.left; leftMargin: 30; verticalCenter: parent.verticalCenter }
+                        text: modelData.name; color: sel ? Theme.heading : Theme.text; font.pixelSize: 14
+                        font.weight: sel ? Font.DemiBold : Font.Normal }
+                    MouseArea { id: rm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: { if (trackPopup.kind === "audio") player.audioTrack = modelData.id; else player.subtitleTrack = modelData.id
+                                     trackPopup.visible = false; wake() } }
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------- bottom controls
     Rectangle {
         id: bottomBar
@@ -382,6 +604,7 @@ Window {
             height: 22
             Text { font.family: Theme.font; id: tCur; anchors.verticalCenter: parent.verticalCenter; text: fmt(scrubbing ? scrubValue : player.position); color: Theme.text; font.pixelSize: 12; width: 52 }
             VSlider {
+                id: seekSlider
                 anchors { left: tCur.right; right: tDur.left; verticalCenter: parent.verticalCenter; leftMargin: 6; rightMargin: 6 }
                 from: 0; to: Math.max(player.duration, 0.001)
                 value: scrubbing ? scrubValue : player.position
@@ -389,10 +612,31 @@ Window {
                 onMoved: (v) => { win.scrubValue = v; wake() }
             }
             Text { font.family: Theme.font; id: tDur; anchors { right: parent.right; verticalCenter: parent.verticalCenter } text: fmt(player.duration); color: Theme.label; font.pixelSize: 12; width: 52; horizontalAlignment: Text.AlignRight }
+            // the picture at the time being dragged to (Jellyfin / Plex seek bar pictures)
+            Rectangle {
+                id: thumbBox
+                property var th: (win.scrubbing && media.hasThumbs && thumbTick.v >= 0) ? media.thumbAt(win.scrubValue) : ({})
+                visible: win.scrubbing && th.url !== undefined
+                readonly property real pw: 240
+                readonly property real ph: th.w > 0 ? pw * th.h / th.w : pw * 9 / 16
+                width: pw + 6; height: ph + 6; radius: 8 * Theme.round; color: "#000000"; border.color: Theme.accentLine; border.width: 2
+                x: Math.max(0, Math.min(parent.width - width, seekSlider.x + seekSlider.width * (win.scrubValue / Math.max(player.duration, 0.001)) - width / 2))
+                y: -height - 10
+                Image {
+                    anchors.centerIn: parent; width: thumbBox.pw; height: thumbBox.ph
+                    source: thumbBox.th.url || ""; cache: true; asynchronous: true; fillMode: Image.PreserveAspectFit
+                    sourceClipRect: thumbBox.th.w > 0 ? Qt.rect(thumbBox.th.x, thumbBox.th.y, thumbBox.th.w, thumbBox.th.h) : Qt.rect(0, 0, 0, 0)
+                }
+                Text { anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 6 }
+                    font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold; color: "white"; style: Text.Outline; styleColor: "black"
+                    text: fmt(win.scrubValue) }
+            }
+            QtObject { id: thumbTick; property int v: 0 }
+            Connections { target: media; function onThumbsChanged() { thumbTick.v++ } }
         }
 
         Rectangle {
-            visible: player.live
+            visible: player.live && !player.retroActive
             anchors { left: parent.left; bottom: controlsRow.top; leftMargin: 22; bottomMargin: 10 }
             width: 58; height: 22; radius: 11 * Theme.round; color: Theme.live
             Text { font.family: Theme.font; anchors.centerIn: parent; text: t("live"); color: Theme.heading; font.pixelSize: 11; font.weight: Font.Bold; font.letterSpacing: 1 }
@@ -401,11 +645,21 @@ Window {
             id: controlsRow
             anchors { left: parent.left; bottom: parent.bottom; leftMargin: 14; bottomMargin: 10 }
             spacing: 2
-            IconButton { size: 40; source: "icons/folder.svg"; onClicked: player.openDialog() }
+            // back to the start screen, or to the Media / Games page the video or game came from
+            IconButton { size: 40; source: "icons/home.svg"; onClicked: { if (media.playingFromLibrary) media.stopPlayback(); else player.closeMedia() } }
+            // sound track and subtitles: a list to pick from, above the button (S still steps through the subtitles)
+            IconButton { id: audioBtn; visible: player.audioTracks.length > 1; size: 40; source: "icons/audiotrack.svg"
+                onClicked: trackPopup.toggle("audio", audioBtn) }
+            IconButton { id: subsBtn; visible: player.subtitleTracks.length > 0; size: 40; source: "icons/subtitles.svg"; opacity: player.subtitleTrack >= 0 ? 1 : 0.55
+                onClicked: trackPopup.toggle("subs", subsBtn) }
             IconButton { size: 40; source: "icons/capture.svg"; active: player.live; onClicked: capDlg.openDialog() }
-            IconButton { size: 40; source: "icons/back10.svg"; onClicked: { player.seekRelative(-10); wake() } }
-            IconButton { size: 46; source: player.playing ? "icons/pause.svg" : "icons/play.svg"; onClicked: { player.togglePlay(); wake() } }
-            IconButton { size: 40; source: "icons/fwd10.svg"; onClicked: { player.seekRelative(10); wake() } }
+            // a game: save and load its state (one slot), start it over
+            IconButton { visible: player.retroActive; size: 40; source: "icons/save.svg"; onClicked: { player.retroSaveState(); wake() } }
+            IconButton { visible: player.retroActive; size: 40; source: "icons/restore.svg"; onClicked: { player.retroLoadState(); wake() } }
+            IconButton { visible: player.retroActive; size: 40; source: "icons/reset.svg"; onClicked: { player.retroReset(); wake() } }
+            IconButton { visible: !player.live; size: 40; source: "icons/back10.svg"; onClicked: { player.seekRelative(-10); wake() } }
+            IconButton { visible: !player.retroActive; size: 46; source: player.playing ? "icons/pause.svg" : "icons/play.svg"; onClicked: { player.togglePlay(); wake() } }
+            IconButton { visible: !player.live; size: 40; source: "icons/fwd10.svg"; onClicked: { player.seekRelative(10); wake() } }
             IconButton { size: 40; source: player.muted || player.volume < 0.01 ? "icons/mute.svg" : "icons/volume.svg"; onClicked: player.muted = !player.muted }
             VSlider {
                 width: 90; anchors.verticalCenter: parent.verticalCenter
@@ -423,11 +677,12 @@ Window {
     // The D-pad / left stick moves between the menu's controls (the nearest one in that direction), A presses,
     // left/right change a slider, LB/RB jump between the columns, B closes the menu.
     // The controller also steers the start screen and the capture dialog (no game is running there).
-    Binding { target: gamepad; property: "grabbed"; value: win.panelOpen || capDlg.visible || psDlg.visible || !player.hasMedia }
+    Binding { target: gamepad; property: "grabbed"; value: win.panelOpen || capDlg.visible || psDlg.visible || lib.visible || !player.hasMedia }
     Connections {
         target: gamepad
         function onMenuCombo() {
             if (capDlg.visible || psDlg.visible) return
+            if (lib.visible && !win.panelOpen) return
             win.panelOpen = !win.panelOpen
             padNav.active = true; padNav.current = null
             if (win.panelOpen) padOpenTimer.restart(); else Qt.callLater(padNav.reset)
@@ -437,6 +692,9 @@ Window {
     // a newly shown dialog starts on its first control
     Connections { target: capDlg; function onVisibleChanged() { if (padNav.active) { padNav.current = null; Qt.callLater(padNav.reset) } } }
     Connections { target: psDlg; function onVisibleChanged() { if (!psDlg.visible) keyRoot.forceActiveFocus(); if (padNav.active) { padNav.current = null; Qt.callLater(padNav.reset) } } }
+    Connections { target: lib; function onVisibleChanged() { if (!lib.visible) keyRoot.forceActiveFocus(); if (padNav.active) { padNav.current = null; Qt.callLater(padNav.reset) } } }
+    Connections { target: lib; function onNavScopeChanged() { if (padNav.active) { padNav.current = null; Qt.callLater(padNav.reset) } } }
+    Connections { target: lib; function onItemsChanged() { if (padNav.active && lib.visible) Qt.callLater(function () { if (padNav.targets().indexOf(padNav.current) < 0) padNav.reset() }) } }
     // the panel fades in (160 ms) and is invisible until then, so the first control is picked once it shows
     Timer { id: padOpenTimer; interval: 200; onTriggered: if (win.panelOpen && !padNav.current) padNav.reset() }
     QtObject {
@@ -454,7 +712,7 @@ Window {
             for (var i = 0; i < item.children.length; ++i) collect(item.children[i], out)
         }
         // what the controller steers: the capture dialog, else the menu, else the start screen
-        function scope() { return psDlg.visible ? psDlg : capDlg.visible ? capDlg : win.panelOpen ? panel : !player.hasMedia ? startCol : null }
+        function scope() { return psDlg.visible ? psDlg : capDlg.visible ? capDlg : win.panelOpen ? panel : lib.visible ? lib.navScope : !player.hasMedia ? startCol : null }
         function targets() { var o = []; collect(scope(), o); return o }
         function centre(t) { var p = t.mapToItem(win.contentItem, t.width / 2, t.height / 2); return p }
         function isSlider(t) { return t && t.neutral !== undefined && t.moved !== undefined }
@@ -479,6 +737,7 @@ Window {
         }
         // LB / RB: the menu's tabs
         function column(step) {
+            if (lib.visible && !win.panelOpen) { lib.switchSource(step); current = null; Qt.callLater(reset); return }
             if (scope() !== panel) return
             panel.switchTab(step)
             current = null
@@ -492,7 +751,7 @@ Window {
             else if (name === "right") { if (isSlider(current)) current.moved(Math.min(current.to, current.value + (current.to - current.from) / 40)); else move(1, 0) }
             else if (name === "lb") column(-1)
             else if (name === "rb") column(1)
-            else if (name === "b") { if (psDlg.visible) psDlg.close(); else if (capDlg.visible) { capDlg.visible = false; capDlg.closed() } else win.panelOpen = false }
+            else if (name === "b") { if (psDlg.visible) psDlg.close(); else if (capDlg.visible) { capDlg.visible = false; capDlg.closed() } else if (win.panelOpen) win.panelOpen = false; else if (lib.visible) lib.back() }
             else if (name === "a" && current && !isSlider(current)) current.clicked(null)
             Qt.callLater(function () { padRing.place() })
         }
@@ -501,13 +760,21 @@ Window {
     Rectangle {
         id: padRing
         z: 1000
-        visible: padNav.active && padNav.scope() !== null && padNav.current !== null && padNav.targets().indexOf(padNav.current) >= 0
+        visible: padNav.active && !hidden && padNav.scope() !== null && padNav.current !== null && padNav.targets().indexOf(padNav.current) >= 0
+        property bool hidden: false   // its card is scrolled out of the Media / Games grid
         color: "transparent"; border.width: 3; border.color: Theme.accent; radius: 8 * Theme.round
         function place() {
             var t = padNav.current; if (!t) return
+            if (lib.visible && lib.inGrid(t)) {
+                var g = t.mapToItem(lib.flick, 0, 0)
+                hidden = g.y < -4 || g.y + t.height > lib.flick.height + 4
+            } else {
+                hidden = false
+            }
             var p = t.mapToItem(win.contentItem, 0, 0), q = t.mapToItem(win.contentItem, t.width, t.height)
             x = p.x - 4; y = p.y - 4; width = q.x - p.x + 8; height = q.y - p.y + 8
         }
+        Connections { target: lib.flick; function onContentYChanged() { padRing.place() } }
         Connections { target: padNav; function onCurrentChanged() {
             // the menu scrolls: bring the selected control into view
             if (padNav.current && panelOpen) {
@@ -518,6 +785,7 @@ Window {
                 else if (p.y + h > f.contentY + f.height - 20)
                     f.contentY = Math.max(0, Math.min(f.contentHeight - f.height, p.y + h - f.height + 40))
             }
+            if (padNav.current && lib.visible && !panelOpen) lib.ensureVisible(padNav.current)
             padRing.place()
         } }
     }
@@ -532,6 +800,18 @@ Window {
         onAwake: { wake(); padNav.active = false }
     }
 
+    // the Media and Games pages (Library.qml); when what was started there is closed, the page comes back
+    Library { id: lib; anchors.fill: parent; z: 90; tr: win.t; onStarted: win.returnTo = lib.mode; onClosed: win.returnTo = "" }
+    Connections {
+        target: player
+        function onMediaChanged() { if (!player.hasMedia && win.returnTo !== "" && !lib.visible) { const m = win.returnTo; lib.openPage(m); win.returnTo = m } }
+        // a film or episode from the Media page that plays to the end: back to the page
+        function onEnded() {
+            if (!media.playingFromLibrary) return
+            if (media.nextTitle !== "" && !mediaPrompt.dismissed) { mediaPrompt.ended = true; return }   // the next episode in 10 s
+            if (win.returnTo === "media") media.stopPlayback()
+        }
+    }
     CaptureDialog { id: capDlg; anchors.fill: parent; z: 100; tr: win.t; onRemotePlay: psDlg.openDialog() }
     RemotePlayDialog { id: psDlg; anchors.fill: parent; z: 101; tr: win.t }
 
@@ -548,9 +828,36 @@ Window {
             }
             return ""
         }
-        Keys.onReleased: (e) => { const k = demoKeyName(e.key); if (k !== "" && !e.isAutoRepeat && player.demoActive) { player.demoKey(k, false); e.accepted = true } }
+        Keys.onReleased: (e) => {
+            if (player.retroActive && !e.isAutoRepeat && e.key === Qt.Key_Backspace) { player.retroRewindHold(false); e.accepted = true; return }
+            if (player.retroActive && !e.isAutoRepeat) { const rk = retroKeyName(e.key); if (rk !== "") { player.retroKey(rk, false); e.accepted = true; return } }
+            const k = demoKeyName(e.key); if (k !== "" && !e.isAutoRepeat && player.demoActive) { player.demoKey(k, false); e.accepted = true }
+        }
+        // a game: the keyboard as a controller (arrows, Z/X = B/A, A/S = Y/X, Q/W = L/R, Enter = Start, Shift = Select)
+        function retroKeyName(k) {
+            switch (k) {
+            case Qt.Key_Up: return "up"; case Qt.Key_Down: return "down"; case Qt.Key_Left: return "left"; case Qt.Key_Right: return "right"
+            case Qt.Key_Z: return "b"; case Qt.Key_X: return "a"; case Qt.Key_A: return "y"; case Qt.Key_S: return "x"
+            case Qt.Key_Q: return "l"; case Qt.Key_W: return "r"; case Qt.Key_Return: case Qt.Key_Enter: return "start"
+            case Qt.Key_Shift: return "select"
+            }
+            return ""
+        }
         Keys.onPressed: (e) => {
             if (psDlg.visible) { if (e.key === Qt.Key_Escape) { psDlg.close(); e.accepted = true } return }
+            if (lib.visible && !win.panelOpen && !capDlg.visible) {
+                // the arrows and Enter steer the page like a controller
+                const nav = { [Qt.Key_Up]: "up", [Qt.Key_Down]: "down", [Qt.Key_Left]: "left", [Qt.Key_Right]: "right",
+                              [Qt.Key_Return]: "a", [Qt.Key_Enter]: "a", [Qt.Key_PageUp]: "lb", [Qt.Key_PageDown]: "rb" }
+                if (e.key === Qt.Key_Escape || e.key === Qt.Key_Backspace) { lib.back(); e.accepted = true }
+                else if (nav[e.key] !== undefined) { padNav.active = true; padNav.press(nav[e.key]); e.accepted = true }
+                return
+            }
+            if (player.retroActive && !win.panelOpen && e.key === Qt.Key_Backspace) { if (!e.isAutoRepeat) player.retroRewindHold(true); e.accepted = true; return }
+            if (player.retroActive && !win.panelOpen && !capDlg.visible && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
+                const rk = retroKeyName(e.key)
+                if (rk !== "") { if (!e.isAutoRepeat) player.retroKey(rk, true); e.accepted = true; return }
+            }
             if (player.demoActive && !win.panelOpen && !capDlg.visible && !(e.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
                 const k = demoKeyName(e.key)
                 if (k !== "") { if (!e.isAutoRepeat) player.demoKey(k, true); e.accepted = true; return }
@@ -579,11 +886,39 @@ Window {
             case Qt.Key_F10: player.toggleRecording(); break
             case Qt.Key_F6: player.addMarker(); break
             case Qt.Key_F12: case Qt.Key_Print: player.screenshot(); break
+            case Qt.Key_S: player.cycleSubtitles(); break
+            case Qt.Key_F2: player.retroSaveState(); break
+            case Qt.Key_F4: player.retroLoadState(); break
+            case Qt.Key_Home: if (media.playingFromLibrary) media.stopPlayback(); else player.closeMedia(); break
             default: return
             }
             e.accepted = true
         }
     }
     }   // hdrRoot
-    Component.onCompleted: { hideTimer.start(); if (startDialog) capDlg.openDialog() }
+    Timer { id: testMenuTimer; interval: testMenu; onTriggered: { win.panelOpen = true; panel.mapOpen = true } }
+    // (VEYAMUX_TEST_MOONLIGHT=<address>: the Remote Play window on its PC tab, that PC added; "gfn": the GeForce NOW tab; "gfnplay": its first game started; "xc" / "xcplay" / "xcsignin": the Xbox Cloud tab / and Play / and Sign in)
+    Timer { id: testGfnPlay; interval: 300; repeat: true
+        onTriggered: {
+            if (player.gfnState === "conflict") { stop(); if (testGfnEnd) player.gfnEndOther(); else player.gfnResumeOther() }
+            else if (player.gfnState === "ready" && player.gfnGames.length > 0 && !testGfnStarted) { testGfnStarted = true; player.gfnPlay(0) }
+        } }
+    property bool testGfnStarted: false
+    readonly property bool testGfnEnd: testMoonlight === "gfnend"
+    Timer { id: testMlTimer; interval: 800
+        onTriggered: {
+            if (testMoonlight === "gfn" || testMoonlight === "gfnplay" || testMoonlight === "gfnend") { psDlg.openDialog(2); if (testMoonlight !== "gfn") testGfnPlay.start() }
+            else if (testMoonlight === "xc" || testMoonlight === "xcplay" || testMoonlight === "xcsignin") { psDlg.openDialog(3); if (testMoonlight === "xcplay") player.xcPlay(); if (testMoonlight === "xcsignin") player.xcSignIn() }
+            else { psDlg.openDialog(1); player.mlAddHost(testMoonlight) }
+        } }
+    Component.onCompleted: {
+        hideTimer.start()
+        if (startDialog) capDlg.openDialog()
+        if (player.signalTestResults.length > 0) { capDlg.openDialog(); capDlg.testView = true }   // VEYAMUX_TEST_SIGNALTEST
+        if (testPage === "audio") Qt.callLater(function () { trackPopup.toggle("audio", audioBtn) })   // VEYAMUX_TEST_PAGE=audio
+        else if (testPage !== "") lib.openPage(testPage)                                          // VEYAMUX_TEST_PAGE
+        else if (startPageNow !== "") lib.openPage(startPageNow)                                  // System -> Start in
+        if (testMenu > 0) testMenuTimer.start()
+        if (testMoonlight !== "") testMlTimer.start()
+    }
 }

@@ -20,14 +20,35 @@
 
 class QQuickWindow;
 
+// One drawn picture's timing (ms), for the diagnostic report: see onBeforeRendering
+struct PaceSample { double due = 0, handed = 0, draw = 0, total = 0, gap = 0; };
+
 class LiveVulkan : public QObject {
     Q_OBJECT
 public:
     LiveVulkan(QQuickWindow* window, veyamux::VkContext* ctx, const QString& shaderDir, QObject* parent = nullptr);
+    // the timing of the last drawn pictures (up to ~900), oldest first
+    std::vector<PaceSample> paceSamples() { std::lock_guard l(paceM_); return {pace_.begin(), pace_.end()}; }
+    veyamux::VkContext* context() const { return ctx_; }
+    // the benchmark: GPU time per frame, unsmoothed, since resetGpuSums()
+    veyamux::GpuTimer::Sums gpuSums() const;
+    void resetGpuSums();
+    // VeyAmux Debug: hardware counters around the live work (EnhanceChain / GpuCounters)
+    bool countersAvailable() const;
+    void setFsr4Dir(const QString& dir);
+    // ScreenTiming: the capture time (steady_clock ns) of a new picture drawn in the frame being rendered, 0 if none
+    int64_t takeDrawnCaptured() { return drawnCaptured_.exchange(0); }
+    bool fsr4Supported(QString* why) const;
+    bool fsr4Fp8Supported(QString* why) const;
+    QString fsr4Path() const;      // "FP8" / "INT8" while FSR 4 runs
+    QString fsr4Fp8Why() const;    // why it is not FP8
+    bool setCountersEnabled(bool on);
+    std::vector<veyamux::GpuCounters::Value> counterValues() const;
     ~LiveVulkan() override;
 
     bool init(std::string& error);                         // load pipelines (call before the window renders)
-    void submit(veyamux::RawFrame& frame);                   // capture thread; swaps: `frame` gets a used buffer back
+    void submit(veyamux::RawFrame& frame);
+    void dropPending();   // any thread: a picture waiting to be drawn gives its capture buffer back                   // capture thread; swaps: `frame` gets a used buffer back
     void setSettings(const veyamux::EnhanceSettings& s);
     void setActive(bool on);
     bool active() const { return active_.load(); }
@@ -94,6 +115,7 @@ private:
     void noteNvidiaPublication(uint64_t epoch, bool generated, double processingMs = -1);
     std::atomic<bool> resetFg_{true};
     std::atomic<bool> active_{false};
+    std::atomic<int64_t> drawnCaptured_{0};   // capture time (steady_clock ns) of the new picture drawn in this frame
     std::atomic<uint64_t> image_{0}, gen_{0};
     std::atomic<int> imgW_{0}, imgH_{0};
     std::atomic<double> lastMs_{0};
@@ -103,6 +125,10 @@ private:
     uint64_t seenGen_ = 0;
     // frame generation pacing
     std::chrono::steady_clock::time_point lastArrival_{};
+    void requestFrame();   // draw a new picture as soon as possible
+    std::chrono::steady_clock::time_point prevDrawStart_{};
+    std::mutex paceM_;
+    std::deque<PaceSample> pace_;
     double frameMs_ = 1000.0 / 60.0;     // smoothed capture interval
     std::atomic<uint64_t> seq_{0};        // bumps for every real frame rendered
     std::atomic<uint64_t> lastHandle_{0};
@@ -122,5 +148,5 @@ private:
     std::thread streamThread_;
     std::atomic<bool> streamQuit_{false};
     void streamLoop();
-    void publish(uint64_t handle, int w, int h, bool recreated);
+    void publish(uint64_t handle, int w, int h, bool recreated, bool newPicture);
 };

@@ -7,6 +7,12 @@ on:
     tags: ['VeyAmux-V.*', 'v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Optional version for candidate validation (artifact only)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -50,7 +56,7 @@ jobs:
 
       - uses: ./.github/actions/build-appimage
         with:
-          version: ${{ steps.release.outputs.version }}
+          version: ${{ steps.release.outputs.version || inputs.version }}
 
   publish:
     needs: appimage

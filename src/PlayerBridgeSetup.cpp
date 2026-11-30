@@ -5,6 +5,7 @@
 // The performance report is text to paste into a bug report: the graphics card, the settings that matter and what
 // VeyAmux measured itself. Nothing personal: no file or folder names, no account, no address.
 #include "PlayerBridge.h"
+#include "ScreenTiming.h"
 #include "CaptureSource.h"
 #include "LosslessScaling.h"
 
@@ -89,8 +90,8 @@ QVariantList PlayerBridge::setupCheck() {
     // a locked 30 fps game with frame generation and no pacing repair: a tip, not a fault
     if (live && s_.frameGen != veyamux::FrameGenMode::Off && !s_.pacingRepair && content.contentFps > 24 && content.contentFps < 36)
         out << item("pacing", "info", L("A 30 fps game with frame generation", "Et 30 fps-spil med frame generation"),
-                    L("If the motion judders now and then, Even out frame pacing moves every picture to an even rhythm (+1 refresh of delay).",
-                      "Hvis bevægelsen hakker indimellem, flytter Jævn billedrytme hvert billede til en jævn rytme (+1 opdatering forsinkelse)."),
+                    L("If the motion judders now and then, Even out frame pacing moves every picture to an even rhythm (about half a refresh of delay).",
+                      "Hvis bevægelsen hakker indimellem, flytter Jævn billedrytme hvert billede til en jævn rytme (cirka en halv opdatering forsinkelse)."),
                     L("Turn it on", "Slå den til"));
     // upscaling a picture that is already as large as the window: work without a sharper result
     if (live && s_.enabled && s_.scale > 1.001f && !s_.retroTv && !s_.pixelActive() && window_) {
@@ -179,15 +180,33 @@ QString PlayerBridge::perfReport() {
     } else {
         r << L("Source: none");
     }
-    static const char* ups[] = {"SGSR", "FSR 3.1", "FSR 1", "NIS", "DLSS SR"};
-    const QString nr[] = {L("off"), L("spatial"), L("temporal"), L("both")};
-    r << L("Picture: enhance %1, %2 %3x, noise reduction %4/%5, AA %6, anti-flicker %7, sharpen %8, texture %9 clarity %10 dehaze %11")
-             .arg(s_.enabled ? L("on") : L("off")).arg(ups[std::clamp(int(s_.upscaler), 0, 4)]).arg(double(s_.scale))
+    static const char* nr[] = {"off", "spatial", "temporal", "both"};
+    r << QString("Picture: enhance %1, %2 %3x, noise reduction %4/%5, AA %6, anti-flicker %7, sharpen %8, texture %9 clarity %10 dehaze %11")
+             .arg(s_.enabled ? "on" : "off").arg(veyamux::upscalerName(s_.upscaler)).arg(double(s_.scale))
              .arg(nr[std::clamp(int(s_.denoise), 0, 3)]).arg(s_.denoiseStrength)
              .arg(s_.fxaa ? (s_.smaa ? "SMAA" : "FXAA") + QString(" q%1").arg(s_.fxaaQuality) : L("off"))
              .arg(s_.deflicker ? L("on") : L("off")).arg(double(s_.sharpen), 0, 'f', 2)
              .arg(double(s_.texture), 0, 'f', 2).arg(double(s_.clarity), 0, 'f', 2).arg(double(s_.dehaze), 0, 'f', 2);
-    QString fg = L("off");
+    if (liveVk_) {
+        QString why;
+        const bool fp8 = liveVk_->fsr4Fp8Supported(&why);
+        r << QString("FSR 4: add-on %1; FP8 on the matrix units %2; running now: %3")
+                 .arg(fsr4Dir_.isEmpty() ? QString("not installed") : fsr4Dir_)
+                 .arg(fp8 ? QString("possible") : "not possible (" + why + ")")
+                 .arg(liveVk_->fsr4Path().isEmpty() ? QString("-") : liveVk_->fsr4Path() +
+                      (liveVk_->fsr4Fp8Why().isEmpty() ? QString() : " (" + liveVk_->fsr4Fp8Why() + ")"));
+    }
+    if (screenTiming_) {
+        if (screenTiming_->available()) {
+            const auto st = screenTiming_->sums();
+            r << QString("Capture -> on screen: %1 ms average over %2 pictures since the last benchmark step%3")
+                     .arg(st.n ? st.total / st.n : 0.0, 0, 'f', 1).arg(st.n)
+                     .arg(st.timeouts ? QString(", %1 presents never completed").arg(st.timeouts) : QString());
+        } else {
+            r << "Capture -> on screen: not measured, " + screenTiming_->why();
+        }
+    }
+    QString fg = "off";
     if (s_.lsfgFg()) fg = QString("Lossless Scaling %1x (lsfg-vk %2, %3)").arg(s_.frameGen == veyamux::FrameGenMode::LsfgFixed3 ? 3 : 2)
                               .arg(lsfg_.layerV2 ? "2" : lsfg_.layerManifest.isEmpty() ? "missing" : "1").arg(translateMessage(lsfgState()));
     else if (s_.frameGen == veyamux::FrameGenMode::FsrFree) fg = "AMD FSR 3.1.6 2x";
@@ -219,10 +238,13 @@ QString PlayerBridge::perfReport() {
         r << L("Delay in VeyAmux: %1 ms, GPU %2 ms per picture").arg(liveVk_->pipelineMs(), 0, 'f', 1).arg(liveVk_->gpuMs(), 0, 'f', 2);
         const auto st = liveVk_->gpuStageMs();
         QStringList parts;
-        static const char* names[] = {"input", "anti-flicker/denoise", "AA", "upscale", "finish", "output"};
-        for (size_t k = 0; k < st.size() && k < 6; ++k) if (st[k] > 0) parts << QString("%1 %2").arg(L(names[k])).arg(st[k], 0, 'f', 2);
-        if (!parts.isEmpty()) r << L("GPU stages (ms): ") + parts.join(", ");
+        static const char* names[] = {"input", "anti-flicker/denoise", "AA", "upscale", "finish", "output", "frame generation"};
+        for (size_t k = 0; k < st.size() && k < 7; ++k) if (st[k] > 0) parts << QString("%1 %2").arg(names[k]).arg(st[k], 0, 'f', 2);
+        if (!parts.isEmpty()) r << "GPU stages (ms): " + parts.join(", ");
     }
+    if (const auto cs = engine_.captureStats(); cs.delivered)
+        r << QString("Capture: %1 pictures, %2 broken%3").arg(cs.delivered).arg(cs.corrupt)
+                 .arg(cs.decodePath.empty() ? QString() : QString(", MJPEG decoded on %1 (%2 ms)").arg(QString::fromStdString(cs.decodePath)).arg(cs.decodeMs, 0, 'f', 1));
     updateOverlay();
     if (!overlayStats_.isEmpty()) r << L("On screen: ") + QString(overlayStats_).replace('\n', " · ");
     r << L("(VeyAmux's own software timing, not controller-to-screen.)");

@@ -1,7 +1,9 @@
-## VeyAmux 1.7 NVIDIA test2.2
+## VeyAmux 2.2.2 NVIDIA sync
 
-O VeyAmux pede ao ambiente de trabalho para manter a tela ligada durante a exibição de vídeo. Isso inclui o jogo que chega pela placa de captura, mesmo com o controle conectado diretamente ao console. Ao parar a exibição, o sistema volta a seguir o tempo de inatividade configurado.
+Includes the upstream 2.2.2 release and subsequent improvements through 36b4f20, while retaining the NVIDIA fork's DLSS Super Resolution, experimental VFG, original settings, and separate update channel.
 
-Esta edição mantém o DLSS Super Resolution e a geração de quadros NVIDIA VFG no Linux. O AppImage recebe atualizações pelo canal do fork Nolfad/VeyAmux.
+- Upstream Media and Games pages, FSR 4 and low-latency improvements, controller fixes, Moonlight and cloud-streaming integrations.
+- Existing NVIDIA features, upscaling profiles and settings identifiers are kept.
+- AppImage and `.zsync` update metadata point to this fork.
 
-Baixe `VeyAmux-x86_64.AppImage`, dê permissão de execução e abra-o.
+See the [upstream releases](https://github.com/8BiTw0LF/VeyAmux/releases) for details.

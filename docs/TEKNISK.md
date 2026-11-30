@@ -16,7 +16,9 @@ sudo apt install cmake ninja-build g++ pkg-config patchelf file python3 glslang-
 `scripts/fetch-tools.sh` henter DXC, linuxdeploy og appimagetool automatisk. Kør AppImage uden FUSE: `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ## Versionsnumre
-VeyAmux har sine egne versionsnumre: **1.0, 1.1 … 1.9, 2.0, 2.1** og så videre, ét trin for hver opdatering på GitHub.
+VeyAmux har sine egne versionsnumre: **1.0, 1.1 … 1.9**, derefter små rettelser som **1.9.1, 1.9.2** … indtil der er
+noget stort nok til **2.0**. VeyAmux Debug hedder `<major>.<minor>.<CI-kørselsnummer>` (fx 1.9.74, også for 1.9.1),
+så ældre debug-byg, der sammenligner del for del, stadig finder nye byg; nye sammenligner kun kørselsnummeret.
 VeyAmux udgives kun som AppImage (Flatpak-udgaven er fjernet efter 1.1).
 - **Tagget** hedder `VeyAmux-V.<version>` (fx `VeyAmux-V.1.0`), både i VeyAmux-repoet og i fork'en. Udgivelsen får
   samme navn.
@@ -30,7 +32,7 @@ VeyAmux udgives kun som AppImage (Flatpak-udgaven er fjernet efter 1.1).
 | Afspilning (FFmpeg), seek, pause, volumen, drag&drop, fuldskærm | ✅ |
 | Hardware-dekodning på AMD/Intel (VAAPI), automatisk fallback til software | ✅ (ikke testet på rigtig GPU endnu) |
 | Lyd via PulseAudio/PipeWire (lyd er master-clock) | ✅ |
-| GPU-kæde: RgbToLinear → [støjreduktion: temporal/NLM] → FXAA (AaLuma+AaFxaa, originale shaders) → **SGSR, AMD FSR 1, NVIDIA NIS eller AMD FSR 3.1** opskalering → sharpen/eksponering/kontrast/mætning → ScaleBlit (sRGB) eller LxPqOut (PQ, HDR-output) | ✅ |
+| GPU-kæde: RgbToLinear → [støjreduktion: temporal/NLM] → FXAA (AaLuma+AaFxaa, originale shaders) → **NVIDIA NIS, SGSR, AMD FSR 3.1 eller AMD FSR 4** opskalering → sharpen/eksponering/kontrast/mætning → ScaleBlit (sRGB) eller LxPqOut (PQ, HDR-output) | ✅ |
 | **AMD FSR 3.1-opskalering** (eksperimentel): FidelityFX FSR 3.1.6 upscaler (SDK 2.4.0-effektkode i SDK 1.1.4-rammen) på Vulkan med VeyAmux' egen sub-pixel-bevægelsesmåling | ✅ (blødere end Lanczos i test, se nedenfor) |
 | **Lossless Scaling frame generation** (Fast 2× / Fast 3×) via brugerens egen lsfg-vk + Lossless Scaling fra Steam | ✅ testet af brugeren på RX 9070 XT / Bazzite |
 | Vulkan-device vælges automatisk (diskret GPU først); `VEYAMUX_VK_DEVICE=<n>` tvinger valg | ✅ |
@@ -133,10 +135,8 @@ Menu → *Forbedring* → *Opskalering* (1,5× / 2× / 3×) og *Metode*:
   så HDR over 1 overlever. Målt 2× (800×450 → 1600×900 af et skærmbillede, PSNR mod originalen): SGSR 26,65 dB, den
   tidligere Lanczos-3 26,53 dB, FSR 1 26,76 dB, NIS 25,46 dB – mindre ringning end Lanczos. Bruges også, når FSR 3.1
   ikke kan starte. Afløste den tidligere Lanczos-3.
-- **AMD FSR 1** – EASU (kantadaptiv opskalering) + RCAS (skarphed, 0,5 stop; `VEYAMUX_FSR1_RCAS=<stop>`) fra FidelityFX
-  SDK'ens `ffx_fsr1.h`, billede for billede (`shaders/LxFsr1.hlsl`), i gamma-2-domænet. Målt 2×: fine detaljer 32,2 dB /
-  detaljegrad 0,93 (Lanczos 32,0 dB / 0,61), naturligt motiv 49,0 / 49,5 dB, vektorgrafik 35,6 / 37,3 dB – synligt
-  skarpere uden ringning, men lidt lavere PSNR på skarpe kanter.
+- **AMD FSR 1** blev fjernet efter 1.9.1: den gav stort set det samme som SGSR og kostede mere. Gemte indstillinger
+  med FSR 1 (værdien 2) bliver til SGSR. Rækkefølgen i menuen er NIS, SGSR, FSR 3.1, FSR 4.
 - **NVIDIA Image Scaling (NIS)** – NVScaler fra NVIDIAs NIS SDK (MIT, `third_party/nis`), `shaders/LxNis.hlsl`:
   6-taps retningsbestemt skalering med adaptiv skarphed, blok 32×24, 256 tråde, `NIS_HDR_MODE` lineær (kæden kører i
   lineært lys, så også HDR-signaler skaleres korrekt). Koefficient-teksturerne (2×64 RGBA32F) uploades én gang.
@@ -364,8 +364,11 @@ spørger VeyAmux selv overfladen om formatet (samme test som Qt) og slår kun HD
 - Fejler capture-kortet (frakoblet), forsøger VeyAmux at åbne det igen hvert sekund med samme tilstand. Kommer der intet
   billede i 3 s, genstartes streamen (hvert 3. sekund) – mange UVC-kort går i stå, når konsollen skifter
   opløsning/Hz/HDR.
-- Kører capture med ≥ 95 fps (tilstandens fps eller målt indhold) i 1 s, sættes frame generation på pause (lsfg-vk-
-  multiplikator 1, indstillingen bevares); under 80 fps i 2 s starter den igen.
+- Frame generation sættes på pause (lsfg-vk-multiplikator 1, indstillingen bevares), når capture-fps (tilstandens eller
+  målt indhold) × multiplikatoren i 1 s er over 1,5 × skærmens Hz, og starter igen under 1,3 × i 2 s. På 120 Hz med 2×:
+  pause over 90 fps, igen under 78 (som de gamle faste 95/80); på 240 Hz kører et 120 fps-signal videre til 240 fps.
+  Signaltesten tager tilstande med op til skærmens Hz (mindst 120), også den hurtigste (fx 1080p240), og mærker
+  *Bedst til 240 fps-spil*, når en sådan tilstand følger med.
 
 ## Lyd
 Capture-lyden går igennem i blokke på 5 ms (før 20 ms) med ca. 20 ms kø ud (før 50 ms); pipewire-pulse sænker sin
@@ -401,6 +404,61 @@ bygget af `cmake/chiaki.cmake` med system-OpenSSL, libcurl, json-c, miniupnpc, l
     video-callbacken.
   - **Konsollens indkodning** kan ikke måles og vises som "+ konsol ~8 ms".
 - Fejlsøgning: `VEYAMUX_PS_LOG=1` viser hele chiakis log.
+
+## Medier (Jellyfin, Plex, egne mapper)
+`src/MediaLibrary.{h,cpp}` (kontekst-egenskaben `media`), siden er `qml/Library.qml` (fælles med Spil).
+- **Jellyfin:** `Authorization: MediaBrowser Client="VeyAmux", Device, DeviceId, Version, Token`. Login med
+  `/Users/AuthenticateByName` eller Quick Connect (`/QuickConnect/Initiate` POST, GET før 10.9; `/QuickConnect/Connect`;
+  `/Users/AuthenticateWithQuickConnect`). Biblioteker `/UserViews` (`/Users/{id}/Views` før 10.9), indhold `/Items`,
+  sæsoner `/Shows/{id}/Seasons`, genrer `/Genres`, fortsæt `/UserItems/Resume`. Afspilning `/Videos/{id}/stream?static=true`;
+  position til `/Sessions/Playing`, `/Playing/Progress`, `/Playing/Stopped` hvert 10. sekund.
+- **Plex:** PIN-login (`plex.tv/api/v2/pins`, browseren til `app.plex.tv/auth`), servere fra `/api/v2/resources`; den
+  første adresse, der svarer på `/identity` (lokale først, relay sidst). Afspilning `{uri}{Part.key}`, position
+  `/:/timeline`, set `/:/scrobble`, plakater `/photo/:/transcode`.
+- **Tokens** ligger i `media/servers/<id>/token` (rapporten skjuler nøgler med "token") og sendes kun som HTTP-headers,
+  også til FFmpeg (`headers`-optionen); en stream med headers genåbnes ikke efter genstart (`openFile_` tom).
+- **Undertekster** (`src/Subtitles.{h,cpp}`, `src/PlayerBridgeSubtitles.cpp`): sporet i filen afkodes i demux-tråden
+  (`avcodec_decode_subtitle2`, ASS-tekst uden formatkoder, PGS/DVD som RGBA); filer ved siden af og fra serveren
+  laves om til UTF-8 (ellers Latin-1) og afkodes helt. Billed-undertekster vises gennem billedudbyderen `image://subs`.
+- **Lydspor:** FFmpeg afkoder ét spor; et andet spor åbner filen igen samme sted (`setPreferredAudio`). Sproget gemmes
+  i `audio/lang`, undertekster i `subs/lang`.
+- **Test:** `tests/mock_media_server.py` (falsk Jellyfin + Plex) og `VEYAMUX_TEST_MEDIA=jellyfin:<url>` / `plex:<url>`.
+
+## Spil (libretro)
+`src/Libretro.{h,cpp}` er en lille libretro-frontend: kilde `retro:<system>` + lydkilde `@retro`, så billedet går
+gennem alt som et capture-kort. `src/GameLibrary.{h,cpp}` (kontekst-egenskaben `games`) scanner, sorterer, finder
+kerner og henter covers; `src/PlayerBridgeGames.cpp` starter spillet.
+- **Egen proces** (`src/RetroRemote.{h,cpp}`): spillet kører i `veyamux --retro-host` (samme program). Billede (3
+  slots), lyd (ring på 1 s, 48 kHz) og controllere går gennem delt hukommelse (memfd), kommandoer og beskeder gennem en
+  `SOCK_SEQPACKET`-socket, og barnets stderr ind i VeyAmux' log. Crasher kernen, slutter spillet med "The emulator
+  crashed" (backtrace i loggen); VeyAmux kører videre. `VEYAMUX_RETRO_INPROC=1`: i VeyAmux' egen proces som før.
+- **Kerne-tråd:** `retro_set_environment`, `retro_init`, derefter de øvrige callbacks (RetroArchs rækkefølge; Mesen
+  crasher ellers). Kørt i kernens fps. Input læses én gang pr. billede. Kommandoer uden data afvises,
+  undtagen dem der betyder noget uden (GPGX's "ingen diskkontrol").
+- **OpenGL-kerner** (`src/RetroGl.{h,cpp}`; N64, Dreamcast, PSP): `SET_HW_RENDER` får en EGL-kontekst uden vindue
+  (Mesas surfaceless, ellers en GPU-device, ellers standard-display; libEGL indlæses først når en kerne beder om det),
+  en framebuffer på kernens største størrelse, og billedet læses tilbage med `glReadPixels` (vendt rigtigt) og går
+  samme vej som software-kernernes. Ingen run-ahead for dem. Vulkan-kerner bruges ikke.
+- **Run-ahead / spol tilbage / Fortsæt:** via `retro_serialize`; pr. system (`games/<system>/runAhead`, `/rewind`),
+  fra for CD- og 3D-systemer. Fortsæt-tilstanden husker sin emulator (`.auto.state.core`).
+- **RetroAchievements** (`src/Achievements.{h,cpp}`, rcheevos v12.5.0 i `third_party/rcheevos`): login på Spil-siden
+  (kun tokenet gemmes, `games/ra/token`), spillet identificeres med rcheevos' hash, hukommelsen tjekkes efter hvert
+  rigtige billede (kernens memory map), serverkald med libcurl i egne tråde. Softcore.
+- **Pr. konsol:** profil bundet til "signalet" `Games: <system>`, emulatorvalg (`games/<system>/core`),
+  knaplayout (`games/<system>/map`).
+- **Billede:** konverteret til RGBA, roteret, forstørret med et helt tal (højde op til 1080) og strakt til kernens
+  aspect. **Lyd:** kø i kernens rate, resamplet til 48 kHz med en rate der følger køens fyld (±0,5 %).
+- **Kerner:** egen mappe (`~/.local/share/VeyAmux/VeyAmux/games/cores`), RetroArch (Flatpak, native, Steam), systemets;
+  ellers `buildbot.libretro.com/nightly/linux/x86_64/latest/<kerne>_libretro.so.zip`. Arkiver (zip, 7z, rar) med libarchive.
+- **Sortering:** mappenavn (RetroArch/ES-DE/EmuDeck/Batocera-navne), ellers filtype, ellers diskens header (cue/iso/m3u).
+  BIOS-filer springes over og kopieres til BIOS-mappen. Flere diske samles i en `.m3u` i `games/playlists`;
+  diskskift med libretros disk control (bakken åbnes, disken skiftes, bakken lukkes efter 60 billeder).
+- **Covers:** `thumbnails.libretro.com/<system>/Named_Boxarts/<navn>.png`, ellers GitHub (`libretro-thumbnails`;
+  symlinks følges); nærmeste navn fra serverens liste eller GitHubs git-træ (gemt en uge). Arkade: titler fra FBNeo's
+  DAT (`games/arcade-names.tsv`). Ikke fundne gemmes i `games/covers-missing.txt` til næste scanning.
+- **Test:** `veyamux-retro-test <kerne> <spil> [crash-kerne [gl-kerne]]` og `tests/run_retro_test.sh` (Gambatte + dmg-acid2,
+  Genesis Plus GX; alt igen i egen proces; `tests/crash_core.c` crasher efter 40 billeder; `tests/gl_core.c` tegner med OpenGL),
+  `VEYAMUX_TEST_GAME=<fil>`, `VEYAMUX_TEST_COVERS=1`, `VEYAMUX_TEST_PAGE=media|games|audio`, `VEYAMUX_GRAB_SIZE=1920x1080`.
 
 ## Retter billedrytmen (frame pacing repair)
 Menu → *Frame generation* → *Ret billedrytmen* (`enh/pacingRepair`, slået fra). `src/FramePacingRepair.h` er taget fra
@@ -517,8 +575,8 @@ Hvor teksterne ligger:
 ## Lav latens (capture)
 Samme princip som Windows-versionen: billedet forlader aldrig GPU'en. Rå YUYV/UYVY/NV12-frames uploades, farvekonverteres og
 forbedres i Vulkan *direkte i Qt's egen frame* (samme Vulkan-enhed, ingen readback, ingen CPU-konvertering), og V4L2-køen
-tømmes så kun det nyeste billede bruges ("mailbox"). Vsync er slået fra som standard (`VEYAMUX_VSYNC=1` slår det til).
-MJPEG dekodes stadig på CPU'en.
+tømmes så kun det nyeste billede bruges ("mailbox"). Vsync er slået fra som standard, undtagen med Lossless Scaling, hvor lsfg-vk's ekstra billeder kun kommer jævnt, når hvert billede venter på skærmen (`VEYAMUX_VSYNC=1` slår det til, `=0` holder det fra).
+MJPEG dekodes til NV12 (se *MJPEG-afkodning* nedenfor) og går samme vej.
 - **Én kopi:** et råt V4L2-billede kopieres ikke ud af driverens buffer i capture-tråden. `RawFrame::ext` peger ind i
   den mmap'ede buffer, og `RawFrame::hold` (shared_ptr med en deleter, der laver `VIDIOC_QBUF`) holder den fra driveren,
   til billedet er erstattet; renderen kopierer den én gang direkte til Vulkans upload-buffer. Der bedes om 6 buffere
@@ -537,6 +595,40 @@ falder tilbage til software. `VEYAMUX_UI=software|vulkan` tvinger valg, `--reset
 ## Capture-kort
 Tryk **C** (eller kamera-ikonet). Vælg enhed, tilstand (★ = anbefalet, ≥50 fps foretrækkes) og lydkilde. Start direkte fra terminal:
 `./VeyAmux-x86_64.AppImage --capture /dev/video0`. Kilden antages at være limited-range (typisk for HDMI-capture).
+
+## MJPEG-afkodning
+`FrameConverter::decodeNv12` (`src/CaptureSource.cpp`) afkoder kortets JPEG'er til NV12, så kun 1,5 byte pr. pixel går
+til GPU'en (33 MB RGBA ved 4K før). Fuld range kommer fra JPEG'ens `color_range`; matrixen følger størrelsen (709 for HD).
+- **Grafikkortet:** FFmpeg-hwaccel (`avcodec_get_hw_config`): først VA-API (AMD/Intel; `VEYAMUX_VAAPI_DEVICE=/dev/dri/renderD128`
+  vælger kortet, når der er flere), så CUDA/NVDEC (NVIDIA). Billedet hentes med `av_hwframe_map(READ)` og kopieres én
+  gang med SSE4.1-streaming-loads (MOVNTDQA), fordi den mappede hukommelse er write-combined og almindelige læsninger dér
+  er meget langsomme (først målt: 17 ms afkodning+hentning på GPU mod 15 ms på CPU). Kan der ikke mappes (NVDEC), bruges
+  `av_hwframe_transfer_data`. Hentetiden vises for sig (F3, signaltesten, loggen). Tre fejl i træk → CPU resten af sessionen.
+- **CPU:** libavcodec med 2 tråde; 4:2:2 (yuvj422p) midles ned til 4:2:0.
+- Indstillingen `cap/mjpegDecode`: 0 automatisk (grafikkort når muligt), 1 grafikkort, 2 CPU. Sættes af *Brug* i
+  signaltesten; sendes til `MediaEngine::setMjpegDecode` før `openCapture`.
+- Ødelagte billeder tælles: afkodningsfejl plus `V4L2_BUF_FLAG_ERROR`. F3 og rapporten viser afkodningsvej og ms.
+- `veyamux-mjpeg-test <fil.jpg>…` afkoder JPEG'er til NV12 og skriver værdier ud (test uden kort).
+
+## Find det bedste signal (capture-dialogen)
+`src/PlayerBridgeSignalTest.cpp`. Kandidater (højst 8, 25–120 fps, uden P010): den største ukomprimerede tilstand ved
+højeste fps og ved 30 fps, 1080p ukomprimeret ved samme fps, en mellemstørrelse (helst 16:9) hvis den er hurtigere end
+den største, MJPEG i største størrelse på grafikkortet og på CPU'en (CPU-kørslen springes over, hvis grafikkortet faldt
+tilbage til CPU), og MJPEG 1080p hvis kortet ikke har ukomprimeret 1080p.
+- Hver kandidat: `startCapture` (3 forsøg), vent til billeder kommer (højst 10 s; intet fra den første = intet signal,
+  testen stopper), 2,5 s indsvingning, 4 s måling: leverede billeder/s (`CaptureSource::deliveredFrames`), mellemrum
+  mellem billederne ved DQBUF (`takeArrivals`: pauser > 1,5 × intervallet), jævnhed som spredningen mellem de viste
+  billeder (`shownTimes`; ved DQBUF er de næsten altid jævne, det ujævne er hvornår billedet er klar), ødelagte, `pipelineMs`, CPU for hele
+  processen, GPU-tid (`gpuSums`), afkodningsvej/-tid og spillets egen fps (ContentProbe).
+- *Følger med*: ≥ 97 % af tilstandens fps, < 2 % ødelagte, højst 2 % pauser. Hver tilstand der følger med, får point
+  for et 30-, et 60- og (hvis kortet har en tilstand over 100 fps) et 120 fps-spil: 55 × min(tilstandens fps, spillets)
+  × jævnhed / spillets fps + 25 × √(pixels/største) (MJPEG × 0,85) + 20 × (1 − ekstra forsinkelse/33 ms), hvor jævnhed
+  = 1 − jitter / et halvt billedinterval af spillet, mindst 0,3; −10 hvis CPU-afkodningen bruger over halvdelen af
+  CPU'en. Mærker: *Bedst til 30/60/120 fps-spil*, *Anbefalet* (den for spillet der kørte: medianen af de målte
+  spil-fps, 60 hvis den ikke kunne måles), *Mindst forsinkelse*, *Skarpest*. Pointene logges.
+- Bagefter startes det, der kørte før; kørte intet, bliver den anbefalede stående. Brugerens billedindstillinger
+  gælder under testen (så GPU-tiden er den rigtige). Resultaterne logges (`Signal test: …`) og kommer med i fejlrapporten.
+- `VEYAMUX_TEST_SIGNALTEST=1` viser dialogen med opdigtede eksempelresultater (skærmbilleder uden kort).
 
 ## Vindue eller skærm som kilde (skærmdeling)
 *Vindue eller skærm …* nederst i enhedslisten (`--capture screencast`) bruger skrivebordets skærmdelings-portal
@@ -583,10 +675,78 @@ til `$APPIMAGE.download`, tjekker GitHubs SHA-256 for filen (ellers SHA-1 fra `.
 den over `$APPIMAGE`. Den kørende kopi fortsætter til genstart. Automatisk søgning højst hver 12. time
 (`update/lastCheck`); `veyamux-update-test [install]` tester det.
 
+## Lav forsinkelse: AMD Anti-Lag og NVIDIA Reflex
+`src/LowLatency.cpp`. VeyAmux opretter selv Vulkan-enheden (Qt får den via `QQuickGraphicsDevice::fromDeviceObjects`) og
+slår ekstra udvidelser til, når grafikkortet har dem (`VkContext::Caps`, i loggen som "Vulkan extras"): VK_AMD_anti_lag,
+VK_NV_low_latency2 + VK_KHR_present_id, VK_KHR_cooperative_matrix (+ VK_EXT_cooperative_matrix_maintenance1,
+VK_EXT_shader_float8) og i VeyAmux Debug VK_KHR_performance_query. Afviser driveren enheden, prøves igen uden dem.
+`VEYAMUX_VK_OPTIONAL=0` udelader dem.
+- **AMD:** `vkAntiLagUpdateAMD` med stage INPUT ved `beforeFrameBegin` (før Qt henter swapchain-billedet; det er her det
+  nyeste capture-billede tages) og PRESENT ved `afterRendering` (lige før Qt præsenterer); samme frameIndex.
+- **NVIDIA:** Qt opretter swapchainen, så et lille Vulkan-lag, der kun indlæses i VeyAmux
+  (`src/vklayer`, `VK_LAYER_VEYAMUX_low_latency`, i AppImage'en under `share/veyamux/vklayer`), tilføjer
+  `VkSwapchainLatencyCreateInfoNV` ved `vkCreateSwapchainKHR` og en `VkPresentIdKHR` ved hver present. VeyAmux henter
+  swapchainen og næste present-ID fra laget (`dlopen(RTLD_NOLOAD)` + `veyamux_ll_swapchain` / `veyamux_ll_next_present_id`),
+  sætter low-latency-tilstand, `vkLatencySleepNV` (venter på en timeline-semafor, højst 100 ms) og markørerne
+  SIMULATION/INPUT/RENDERSUBMIT/PRESENT. Laget indlæses kun med et NVIDIA-kort (sysfs vendor 0x10de) og ikke med Lossless
+  Scaling. `VEYAMUX_LOW_LATENCY_LAYER=0` udelader det, `=1` indlæser det på alle grafikkort (test af gennemstilling).
+- Indstillingen `disp/lowLatency` (Skærm-fanen), fra som standard indtil den er afprøvet. Benchmarken har et trin uden og
+  med. Forsinkelseskolonnen slutter ved det færdige billede; tiden i køen til skærmen er ikke med.
+
+## FSR 4 (AI-opskalering, tilføjelse)
+AMD's FSR 4.0.2 (FidelityFX SDK 2.0.0, MIT) er ikke en del af VeyAmux. AMD's to modeller (INT8 og FP8), deres vægte og
+pre-/post-passene bygges til SPIR-V i repoet **VeyAmux-FSR4** (`build.sh`, DXC 1.9.2609, reproducerbart arkiv); ændringerne for Vulkan står i
+dets NOTICE.md (eksplicit register for pre-passets vægte, `QuadReadAcross*` som subgroup-shuffle, `_Static_assert` fjernet,
+32-bit teksturtyper, RGB-storage-skrivninger som float4, indgangspunkt `main`).
+- **Hentning** (`src/Fsr4Addon.cpp`): kun når brugeren trykker *Hent FSR 4*. Arkivet fra GitHub-udgivelsen `v2` tjekkes
+  mod en fast SHA-256 i koden, kun filer under `fsr4/` accepteres, og hver fil tjekkes mod manifestet, før det lægges i
+  `~/.local/share/VeyAmux/fsr4/2` (v1 havde kun INT8; den hentes igen). `VEYAMUX_FSR4_DIR=<mappe>` bruger en anden mappe (test, egne byg).
+- **Kørsel** (`src/Fsr4Upscaler.cpp`): den del af AMD's provider VeyAmux behøver, skrevet til Vulkan. Pr. billede:
+  pre-pass (genprojicerer historikken, laver netværkets input i scratch-bufferen), 12 netværkspasses (pakkede 8-bit
+  prikprodukter, `shaderIntegerDotProduct`) og post-pass (billede, historik og de "rekurrente" træk til næste billede).
+  Lineær farve, bevægelse fra kædens fælles bevægelsesfelt i inputpixels (`mv_scale` = 1/inputstørrelse), ingen jitter,
+  ingen dybde (en nul-tekstur), eksponering 1. AMD's preset efter skalafaktor (native, quality ≥ 1,5, balanced ≥ 1,69,
+  performance ≥ 1,99, ultra performance ≥ 2,99); netværket for 1080p eller 2160p efter udgangsstørrelsen; udgangen skal
+  have lige mål og højst være 3840×2160 (ellers SGSR med en besked). SPIR-V'ens bindinger tjekkes mod layoutet før brug.
+- **Test:** `veyamux-upscale-test <shaders> in.rgba W H N out.rgba fsr4 2` med `VEYAMUX_FSR4_DIR`. På lavapipe: korrekt
+  billede; med bevægelse vinder den over billederne (31,2 dB mod SGSR's 30,4 på en testsekvens).
+- **FP8 på matrixenhederne** (AMD's egen vej på RDNA 4, `fsr4_model_v07_fp8_no_scale`): AMD's kode bruger
+  `AmdWaveMatrix*` fra AMD's D3D12-driverudvidelse. VeyAmux-FSR4 har sin egen implementering af det API
+  (`vulkan/AmdExtD3D/AmdExtD3DShaderIntrinsicsMatrixOps.hlsl`) på VK_KHR_cooperative_matrix + VK_EXT_shader_float8 (E4M3)
+  + VK_EXT_cooperative_matrix_maintenance1 (akkumulator → A/B). DXC's optimering kender ikke FP8 endnu, så shaderne
+  bygges med stedfortrædere (int8-komponent, OpConvertFToS, OpFConvert mellem brug), som `tools/spv_float8.py` udskifter;
+  en nyere spirv-val validerer resultatet. Vulkan har ingen FP8-akkumulator: AMD's FP8-akkumulatorer holdes som FP8
+  B-matricer og bliver til F32 ved en eksakt gange med identitetsmatricen. F32 → FP8 (CopySat) går F32 → F16 → B → E4M3
+  efter klemning til ±448. Matrix-load/store går gennem StructuredBuffer-aliaser af vægt- og scratch-bufferne.
+  Afvikling som AMD's WMMA-sti: pre-pass i grupper på 64×2 pixels, 12 netværkspasses med AMD's størrelser og efter
+  pre-passet og hvert pass undtagen 6 et lille pass, der nulstiller udgangstensorens kant; alt i 32-brede bølger
+  (`requiredSubgroupSize` 32). Valgt, når GPU'en har det hele (inkl. 16×16×16 FP8×FP8→F32 og F16-formerne) og tilføjelsen
+  har FP8-shaderne; ellers, eller hvis FP8 ikke kan indlæses, INT8. Rapporten og benchmarken siger, hvilken der kører
+  (benchmarken har også et INT8-trin til sammenligning). `VEYAMUX_FSR4_FP8=0` slår FP8 fra.
+- **Test af FP8 uden RDNA 4:** `EMULATE=1 ./build.sh` i VeyAmux-FSR4 bygger FP8-shaderne på en emulering af
+  matrixenhederne i almindelig HLSL; med `VEYAMUX_FSR4_FP8=emulate` (og `VEYAMUX_FENCE_TIMEOUT_S=3000`, for den er langsom)
+  kører de på lavapipe og sammenlignes med INT8.
+
+## Capture → skærm (VeyAmux Debug)
+`src/ScreenTiming.cpp`. VeyAmux' egen forsinkelse slutter, når billedet er færdigt på GPU'en; tiden derefter (swapchain,
+køen til skærmen, VSync) er dér, Anti-Lag/Reflex og VSync gør en forskel. Med Debug-kontakten *Measure to the screen*
+(`VEYAMUX_SCREEN_TIMING=1`, genstart) slår enheden VK_KHR_present_id + VK_KHR_present_wait til, VeyAmux' eget Vulkan-lag
+(`src/vklayer`) indlæses på alle GPU'er og giver hver present et ID, og en tråd venter på present'en efter hvert nyt
+capture-billede: capture-tidsstempel → present færdig. Benchmarken får kolonnen *to screen* (`screen_ms` i CSV'en), og
+rapporten et gennemsnit. Med Lossless Scaling er det det første billede, lsfg-vk viser efter VeyAmux'.
+
+## Grafikkortets hardwaretællere (VeyAmux Debug)
+`src/GpuCounters.cpp`. VK_KHR_performance_query (RADV på RDNA 4 og andre nyere kort). Kun tællere med scope COMMAND,
+der kan måles i ét pass (Qt sender kommandobufferen, så multi-pass-submit-info kan ikke tilføjes), de mest sigende
+først efter navn (busy, hukommelse, cache …), højst 12. Profiling-låsen tages, når tællerne slås til i Debug-fanen, og
+holdes til VeyAmux lukker. Gennemsnit kommer i rapporten og som `counters`-kolonne i benchmark-CSV'en.
+
 ## Miljøvariabler
 `VEYAMUX_HDR_OUT=0` (slå HDR-output fra) · `VEYAMUX_HDR_MODE=hdr10|scrgb` · `VEYAMUX_GAMESCOPE=0` · `VEYAMUX_AUDIO_MS=<ms>` ·
-`--fullscreen` · `--capture last` · `VEYAMUX_REC_SOFTWARE=1` (optag med libx264) · `VEYAMUX_FSR1_RCAS=<stop>` ·
-`VEYAMUX_UI=software|vulkan` · `VEYAMUX_VSYNC=1` · `--reset-ui` · `VEYAMUX_LSFG=0` (slå lsfg-vk fra) · `VEYAMUX_DEBUG_FG=1` (logger frame generation og opskalering i den direkte capture-vej) · `VEYAMUX_NO_GPU=1` (slå Vulkan-kæden fra) · `VEYAMUX_HWDEC=0` (slå VAAPI fra) · `VEYAMUX_PS_SWDECODE=1` (Remote Play: software-afkodning) · `VEYAMUX_FILE_GPU=0` (videofiler: gammel CPU-vej) · `VEYAMUX_CAPTURE_COPY=1` (capture: kopi som før) · `VEYAMUX_DEDUP_SPARSE=1` (dublet-fjernelse med det gamle glisne gitter) · `VEYAMUX_NO_UPDATE_CHECK=1` (ingen automatisk søgning efter opdateringer) · `--tab=N` (åbn menuen på fane N, med `--panel`) · `VEYAMUX_VAAPI_DEVICE=/dev/dri/renderD128` · `VEYAMUX_VK_DEVICE=n` · `VEYAMUX_SHADER_DIR`
+`--fullscreen` · `--capture last` · `VEYAMUX_REC_SOFTWARE=1` (optag med libx264) ·
+`VEYAMUX_UI=software|vulkan` · `VEYAMUX_VSYNC=1|0` · `--reset-ui` · `VEYAMUX_LSFG=0` (slå lsfg-vk fra) · `VEYAMUX_DEBUG_FG=1` (logger frame generation og opskalering i den direkte capture-vej) · `VEYAMUX_NO_GPU=1` (slå Vulkan-kæden fra) · `VEYAMUX_HWDEC=0` (slå VAAPI fra) · `VEYAMUX_PS_SWDECODE=1` (Remote Play: software-afkodning) · `VEYAMUX_FILE_GPU=0` (videofiler: gammel CPU-vej) · `VEYAMUX_CAPTURE_COPY=1` (capture: kopi som før) · `VEYAMUX_DEDUP_SPARSE=1` (dublet-fjernelse med det gamle glisne gitter) · `VEYAMUX_NO_UPDATE_CHECK=1` (ingen automatisk søgning efter opdateringer) · `VEYAMUX_DEBUG_PACE=1` (logger for hvert billede: capture → pacer → renderer → tegning) · `VEYAMUX_QT_UPDATE=1` (tegn via Qt's update() som før, der venter på compositorens frame callback) · `VEYAMUX_GAMESCOPE_KEEPALIVE=0` (gamescope: slå hold-markøren-i-live fra) · `VEYAMUX_BENCH_FAST=1` (VeyAmux Debug: en meget kort benchmark, til test) · `VEYAMUX_FSR_OWN_MOTION=1` (FSR 3.1 beregner sin egen bevægelse som før 1.9 i stedet for at genbruge kædens fælles bevægelsesfelt) · `VEYAMUX_VK_OPTIONAL=0` (ingen ekstra Vulkan-udvidelser) · `VEYAMUX_LOW_LATENCY_LAYER=0|1` · `VEYAMUX_FSR4_DIR=<mappe>` · `VEYAMUX_FSR4_FP8=0|emulate` · `VEYAMUX_FENCE_TIMEOUT_S=<s>` · `VEYAMUX_SCREEN_TIMING=1` (Debug: capture → skærm)
+
+**VeyAmux Debug** bygges med `VEYAMUX_FLAVOR=debug scripts/build-appimage.sh` (CMake: `-DVEYAMUX_DEBUG_BUILD=ON`, RelWithDebInfo, `VEYAMUX_BUILD_NUMBER`). Den hedder `VeyAmux-Debug` over for Qt (egne indstillinger og datamappe), opdaterer sig fra pre-releasen `debug-build`, som CI flytter ved hvert push til main, og har Debug-fanen (src/PlayerBridgeDebug.cpp, src/Diagnostics.cpp). CI-jobbet `sanitizers` bygger testene med ASan + UBSan. · `--tab=N` (åbn menuen på fane N, med `--panel`) · `VEYAMUX_VAAPI_DEVICE=/dev/dri/renderD128` · `VEYAMUX_VK_DEVICE=n` · `VEYAMUX_SHADER_DIR`
 
 ## Genvejstaster
 Mellemrum afspil/pause · ←/→ ±5 s (Shift ±30 s) · ↑/↓ volumen · F fuldskærm · E forbedring til/fra · P panel · M lyd fra · O åbn ·

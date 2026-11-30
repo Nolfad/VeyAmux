@@ -1,5 +1,6 @@
 // VeyAmux for Linux: PlayStation Remote Play through chiaki-ng's library (see RemotePlay.h).
 #include "RemotePlay.h"
+#include "DualSense.h"
 #include "CaptureSource.h"
 
 extern "C" {
@@ -26,6 +27,7 @@ extern "C" {
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -355,6 +357,10 @@ bool wake(const Registered& r, std::string& error) {
 namespace {
 std::mutex g_cfgM;
 StreamConfig g_cfg;
+static bool dualSenseAllowed() {
+    const char* v = std::getenv("VEYAMUX_DUALSENSE");
+    return !v || std::string(v) != "0";
+}
 std::function<void(int, int)> g_rumble;
 }
 
@@ -397,10 +403,19 @@ struct Stream::Impl {
     std::atomic<double> decodeMs{0};
     std::atomic<uint64_t> framesLost{0};
 
+    // a DualSense is connected (PS5): the console is told so, and sends haptics and adaptive triggers
+    bool dualSense = false;
+    std::unique_ptr<dualsense::Haptics> haptics;
+    static void hapticsCb(uint8_t* buf, size_t size, void* user) {
+        auto* s = static_cast<Impl*>(user);
+        if (s->haptics) s->haptics->push(buf, size);
+    }
+
     ~Impl() { stop(); }
 
     void stop() {
         if (started) { chiaki_session_stop(&session); chiaki_session_join(&session); started = false; }
+        if (dualSense) { haptics.reset(); dualsense::clearTriggers(); dualSense = false; }
         if (sessionInit) { chiaki_session_fini(&session); sessionInit = false; }
         if (opusInit) { chiaki_opus_decoder_fini(&opus); opusInit = false; }
         if (dec) avcodec_free_context(&dec);
@@ -559,6 +574,11 @@ struct Stream::Impl {
             }
             break;
         }
+        case CHIAKI_EVENT_TRIGGER_EFFECTS:
+            if (s->dualSense)
+                dualsense::setTriggers(e->trigger_effects.type_left, e->trigger_effects.left, e->trigger_effects.type_right,
+                                       e->trigger_effects.right);
+            break;
         case CHIAKI_EVENT_RUMBLE: {
             std::function<void(int, int)> cb;
             { std::lock_guard l(g_cfgM); cb = g_rumble; }
@@ -631,7 +651,9 @@ bool Stream::open(const std::string& path, std::string& error) {
     }
     ci.video_profile_auto_downgrade = true;
     ci.enable_keyboard = false;
-    ci.enable_dualsense = false;
+    // (VEYAMUX_DUALSENSE=0: always connect as a DualShock 4, plain rumble only)
+    p->dualSense = ps5 && dualSenseAllowed() && dualsense::connected();
+    ci.enable_dualsense = p->dualSense;
     ci.enable_idr_on_fec_failure = true;
     ci.packet_loss_max = 0.05;
     ci.auto_regist = false;
@@ -647,6 +669,17 @@ bool Stream::open(const std::string& path, std::string& error) {
     chiaki_session_set_audio_sink(&p->session, &sink);
     chiaki_session_set_video_sample_cb(&p->session, Impl::videoCb, p.get());
     chiaki_session_set_event_cb(&p->session, Impl::eventCb, p.get());
+    if (p->dualSense) {
+        p->haptics = std::make_unique<dualsense::Haptics>([](int low, int high) {
+            std::function<void(int, int)> cb;
+            { std::lock_guard l(g_cfgM); cb = g_rumble; }
+            if (cb) cb(low, high);
+        });
+        ChiakiAudioSink hs{};
+        hs.user = p.get();
+        hs.frame_cb = Impl::hapticsCb;
+        chiaki_session_set_haptics_sink(&p->session, &hs);
+    }
     chiaki_controller_state_set_idle(&p->ctrl);
     if (chiaki_session_start(&p->session) != CHIAKI_ERR_SUCCESS) { error = "Could not connect to the console"; return false; }
     p->started = true;

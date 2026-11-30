@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "VeyAmux Xbox Cloud",
+  "version": "1.0",
+  "description": "Better xCloud and VeyAmux's bridge for Xbox Cloud Gaming in VeyAmux",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.xbox.com/*/play*",
+        "https://www.xbox.com/play*",
+        "https://www.xbox.com/*/auth/msa*"
+      ],
+      "js": [
+        "config.js",
+        "better-xcloud.user.js",
+        "veyamux.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://login.live.com/*",
+        "https://login.microsoftonline.com/*",
+        "https://account.microsoft.com/*",
+        "https://account.xbox.com/*",
+        "https://www.xbox.com/*/auth/*"
+      ],
+      "exclude_matches": [
+        "https://www.xbox.com/*/auth/msa*"
+      ],
+      "js": [
+        "config.js",
+        "veyamux.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ],
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://www.xbox.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "csp",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}

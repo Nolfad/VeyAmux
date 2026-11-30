@@ -1,5 +1,8 @@
 // QML-facing wrapper around veyamux::MediaEngine.
 #pragma once
+#include <QRectF>
+#include <map>
+#include <array>
 #include "AppUpdate.h"
 #include "DisplayIdleInhibitor.h"
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include <atomic>
 #include <QStandardPaths>
 #include "LiveVulkan.h"
+#include "LowLatency.h"
 #include "LosslessScaling.h"
 #include "MediaEngine.h"
 #include "ObsStream.h"
@@ -24,6 +28,9 @@
 #include <QMutex>
 #include <QObject>
 #include <QTimer>
+#include <QHash>
+#include <QSet>
+#include <QJsonObject>
 #include <QUrl>
 #include <QVariantList>
 #include <QPointer>
@@ -31,12 +38,58 @@
 #include <QWindow>
 #include <memory>
 
+class QProcess;
+class LowLatency;
+class ScreenTiming;
 class PlayerBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaChanged)
+    // VeyAmux Debug (PlayerBridgeDebug.cpp): the Debug tab, the full report and the benchmark
+    Q_PROPERTY(bool debugBuild READ debugBuild CONSTANT)
+    Q_PROPERTY(QString buildInfo READ buildInfo CONSTANT)
+    Q_PROPERTY(bool benchRunning READ benchRunning NOTIFY benchChanged)
+    Q_PROPERTY(QString benchText READ benchText NOTIFY benchChanged)
+    Q_PROPERTY(double benchProgress READ benchProgress NOTIFY benchChanged)
+    Q_PROPERTY(QString lastReport READ lastReport NOTIFY benchChanged)
+    Q_PROPERTY(bool debugRestartNeeded READ debugRestartNeeded NOTIFY benchChanged)
+    // VeyAmux Debug: the graphics card's hardware counters (VK_KHR_performance_query, RDNA 4 and other recent GPUs)
+    Q_PROPERTY(bool gpuCountersAvailable READ gpuCountersAvailable NOTIFY benchChanged)
+    Q_PROPERTY(bool gpuCounters READ gpuCounters WRITE setGpuCounters NOTIFY benchChanged)
+    // "Find the best signal" in the capture dialog (PlayerBridgeSignalTest.cpp)
+    Q_PROPERTY(bool signalTestRunning READ signalTestRunning NOTIFY signalTestChanged)
+    Q_PROPERTY(QString signalTestText READ signalTestText NOTIFY signalTestChanged)
+    Q_PROPERTY(double signalTestProgress READ signalTestProgress NOTIFY signalTestChanged)
+    Q_PROPERTY(QVariantList signalTestResults READ signalTestResults NOTIFY signalTestChanged)
     // the demo scene (DemoSource.h): available in this build, running as the source, and how far its world is built
     Q_PROPERTY(bool demoAvailable READ demoAvailable CONSTANT)
     Q_PROPERTY(bool demoActive READ demoActive NOTIFY mediaChanged)
+    Q_PROPERTY(bool retroActive READ retroActive NOTIFY mediaChanged)   // a game from the Games page runs
+    Q_PROPERTY(int retroDiscs READ retroDiscs NOTIFY retroDiscChanged)  // discs of the game (0/1: one)
+    // run-ahead (0-2 frames) and rewind for the running game's system
+    Q_PROPERTY(int retroRunAhead READ retroRunAhead WRITE setRetroRunAhead NOTIFY retroOptionsChanged)
+    Q_PROPERTY(bool retroRewind READ retroRewind WRITE setRetroRewind NOTIFY retroOptionsChanged)
+    Q_PROPERTY(bool retroRewindOnL2 READ retroRewindOnL2 NOTIFY retroOptionsChanged)
+    // the emulators this system can use (best first) and the one chosen for it (used from the next start)
+    Q_PROPERTY(QStringList retroCores READ retroCores NOTIFY retroOptionsChanged)
+    Q_PROPERTY(QString retroCore READ retroCore WRITE setRetroCore NOTIFY retroOptionsChanged)
+    Q_PROPERTY(QString retroCoreRunning READ retroCoreRunning NOTIFY retroOptionsChanged)
+    // the console's buttons and the controller button each one is on, kept per system:
+    // [{button: "B", phys: 0}] (phys: Cross 0, Circle 1, Square 2, Triangle 3, L1 8, R1 9, Options 12, Share 13, L2 16, R2 17, -1 none)
+    Q_PROPERTY(QVariantList retroMap READ retroMap NOTIFY retroOptionsChanged)
+    // the page VeyAmux opens on: "" (the start screen), "games" or "media"
+    Q_PROPERTY(QString startPage READ startPage WRITE setStartPage NOTIFY startPageChanged)
+    Q_PROPERTY(int retroDisc READ retroDisc NOTIFY retroDiscChanged)    // the one in the tray (1 = the first)
+    // subtitles (PlayerBridgeSubtitles.cpp): the tracks [{id, name, lang}], the one shown (-1 off), the line due now
+    // (text, or a picture: its URL, its place on the video as fractions, the video's aspect)
+    Q_PROPERTY(QVariantList subtitleTracks READ subtitleTracks NOTIFY subtitlesChanged)
+    // sound tracks of a file [{id, name}] ("Dansk · AC-3 5.1"), and the one playing
+    Q_PROPERTY(QVariantList audioTracks READ audioTracks NOTIFY mediaChanged)
+    Q_PROPERTY(int audioTrack READ audioTrack WRITE setAudioTrack NOTIFY mediaChanged)
+    Q_PROPERTY(int subtitleTrack READ subtitleTrack WRITE setSubtitleTrack NOTIFY subtitlesChanged)
+    Q_PROPERTY(QString subtitleText READ subtitleText NOTIFY subtitleChanged)
+    Q_PROPERTY(QString subtitleImage READ subtitleImage NOTIFY subtitleChanged)
+    Q_PROPERTY(QRectF subtitleBox READ subtitleBox NOTIFY subtitleChanged)
+    Q_PROPERTY(double subtitleAspect READ subtitleAspect NOTIFY subtitleChanged)
     Q_PROPERTY(double demoProgress READ demoProgress NOTIFY demoChanged)
     Q_PROPERTY(bool live READ live NOTIFY mediaChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
@@ -50,6 +103,8 @@ class PlayerBridge : public QObject {
     // Output device (sink name, "" = system default) and loudness levelling
     Q_PROPERTY(QString audioOutput READ audioOutput WRITE setAudioOutput NOTIFY audioChanged)
     Q_PROPERTY(bool normalize READ normalize WRITE setNormalize NOTIFY audioChanged)
+    Q_PROPERTY(bool surround READ surround WRITE setSurround NOTIFY audioChanged)        // 5.1 films as 5.1
+    Q_PROPERTY(int subtitleSize READ subtitleSize WRITE setSubtitleSize NOTIFY subtitleStyleChanged)   // 0 small .. 3 largest
     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY audioChanged)
     // spectrum of the source's sound (before volume and mute): 24 bands 0..1, ~30 updates per second
     Q_PROPERTY(QVariantList audioBands READ audioBands NOTIFY audioMeterChanged)
@@ -72,7 +127,11 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(bool nvidiaAutoRegulate READ nvidiaAutoRegulate WRITE setNvidiaAutoRegulate NOTIFY enhanceChanged)
     Q_PROPERTY(QString nvidiaRegulationStatus READ nvidiaRegulationStatus NOTIFY statsChanged)
     Q_PROPERTY(QString nvidiaVfgError READ nvidiaVfgError NOTIFY statsChanged)
+    // AMD FSR 4 add-on: 0 the GPU cannot run it, 1 not installed, 2 downloading, 3 ready, 4 not offered yet
+    Q_PROPERTY(int fsr4State READ fsr4State NOTIFY fsr4Changed)
+    Q_PROPERTY(QString fsr4Text READ fsr4Text NOTIFY fsr4Changed)
     Q_PROPERTY(QString upscalerError READ upscalerError NOTIFY statsChanged)
+    Q_PROPERTY(QString fsr4Path READ fsr4Path NOTIFY statsChanged)   // "FP8" / "INT8" while FSR 4 runs
     // Frame generation: 0 off, 2 Lossless Scaling fixed 2x (default), 3 Lossless Scaling fixed 3x
     Q_PROPERTY(int frameGenMode READ frameGenMode WRITE setFrameGenMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool lsfgPerformance READ lsfgPerformance WRITE setLsfgPerformance NOTIFY lsfgChanged)
@@ -134,6 +193,9 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(bool vrr READ vrr WRITE setVrr NOTIFY enhanceChanged)
     // frame pacing repair for frame generation (MediaEngine / FramePacingRepair.h)
     Q_PROPERTY(bool pacingRepair READ pacingRepair WRITE setPacingRepair NOTIFY enhanceChanged)
+    // AMD Anti-Lag / NVIDIA Reflex for the window (LowLatency); method is empty when the GPU/driver has neither
+    Q_PROPERTY(bool lowLatency READ lowLatency WRITE setLowLatencyOn NOTIFY enhanceChanged)
+    Q_PROPERTY(QString lowLatencyMethod READ lowLatencyMethod NOTIFY enhanceChanged)   // set after the window exists (main.cpp)
     Q_PROPERTY(bool hudLock READ hudLock WRITE setHudLock NOTIFY enhanceChanged)
     // the desktop has VRR on for a screen while Lossless Scaling is chosen: lsfg-vk 2 cannot pace its frames then
     Q_PROPERTY(bool lsfgVrrWarning READ lsfgVrrWarning NOTIFY lsfgChanged)
@@ -199,6 +261,28 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(int psFps READ psFps WRITE setPsFps NOTIFY psChanged)            // 30 / 60
     Q_PROPERTY(bool psHdr READ psHdr WRITE setPsHdr NOTIFY psChanged)           // PS5: HDR picture
     Q_PROPERTY(bool psActive READ psActive NOTIFY mediaChanged)
+    // Moonlight (Moonlight.h): the PCs added, [{id, name, address, paired, online, currentGame, apps: [{id, name}]}];
+    // the PIN shown while pairing; the picture asked for
+    Q_PROPERTY(QVariantList mlHosts READ mlHosts NOTIFY psChanged)
+    Q_PROPERTY(QString mlPin READ mlPin NOTIFY psChanged)
+    Q_PROPERTY(QString mlPairingId READ mlPairingId NOTIFY psChanged)   // the PC the PIN is for
+    Q_PROPERTY(int mlHeight READ mlHeight WRITE setMlHeight NOTIFY psChanged)   // 720 / 1080 / 1440 / 2160
+    Q_PROPERTY(int mlFps READ mlFps WRITE setMlFps NOTIFY psChanged)            // 30 / 60 / 120
+    Q_PROPERTY(bool mlHdr READ mlHdr WRITE setMlHdr NOTIFY psChanged)
+    // GeForce NOW (Gfn.h, the add-on GfnAddon.h, OpenNOW's core): where it stands ("missing", "installing", "starting",
+    // "error", "signedOut", "signIn", "ready", "launching", "queue"), the sign-in code, the account's games
+    Q_PROPERTY(QString gfnState READ gfnState NOTIFY gfnChanged)
+    Q_PROPERTY(QString gfnMessage READ gfnMessage NOTIFY gfnChanged)
+    Q_PROPERTY(QString gfnCode READ gfnCode NOTIFY gfnChanged)
+    Q_PROPERTY(QString gfnUrl READ gfnUrl NOTIFY gfnChanged)
+    Q_PROPERTY(QString gfnUser READ gfnUser NOTIFY gfnChanged)
+    Q_PROPERTY(QVariantList gfnGames READ gfnGames NOTIFY gfnChanged)
+    Q_PROPERTY(int gfnProgress READ gfnProgress NOTIFY gfnChanged)
+    // Xbox Cloud (Xcloud.h, the browser BrowserAddon.h): "missing", "installing", "ready", "signIn" (the visible browser
+    // is open), the download's progress, a message
+    Q_PROPERTY(QString xcState READ xcState NOTIFY xcChanged)
+    Q_PROPERTY(QString xcMessage READ xcMessage NOTIFY xcChanged)
+    Q_PROPERTY(int xcProgress READ xcProgress NOTIFY xcChanged)
 public:
     explicit PlayerBridge(const QString& shaderDir, QObject* parent = nullptr);
     ~PlayerBridge() override;
@@ -206,6 +290,35 @@ public:
     bool hasMedia() const { return engine_.isOpen(); }
     bool demoAvailable() const;
     bool demoActive() const { return demoActive_ && engine_.isOpen(); }
+    bool retroActive() const { return retroActive_ && engine_.isOpen(); }
+    int retroDiscs() const { return retroDiscs_; }
+    int retroRunAhead() const;
+    void setRetroRunAhead(int frames);
+    bool retroRewind() const;
+    void setRetroRewind(bool on);
+    bool retroRewindOnL2() const { return retroRewindKey_; }
+    QStringList retroCores() const;
+    QString retroCore() const;
+    void setRetroCore(const QString& core);
+    QString retroCoreRunning() const { return retroCoreRunning_; }
+    QVariantList retroMap() const;
+    Q_INVOKABLE void cycleRetroMap(int row);       // the next controller button for that console button
+    Q_INVOKABLE void resetRetroMap();
+    QString startPage() const { return QSettings().value("ui/startPage").toString(); }
+    void setStartPage(const QString& p) { QSettings().setValue("ui/startPage", p); emit startPageChanged(); }
+    int retroDisc() const { return retroDisc_; }
+    QVariantList subtitleTracks() const;
+    QVariantList audioTracks() const;
+    int audioTrack() const { return engine_.isOpen() && !engine_.isLive() ? engine_.audioTrack() : -1; }
+    int subtitleTrack() const;
+    QString subtitleText() const { return subText_; }
+    QString subtitleImage() const { return subImageUrl_; }
+    QRectF subtitleBox() const { return subBox_; }
+    double subtitleAspect() const { return subAspect_; }
+    static class QQuickImageProvider* subtitleImageProvider();   // "image://subs/..."
+    // a subtitle file's contents for the open video (from a media server); announce: pick it if it fits the
+    // remembered language and tell the UI
+    void addSubtitleData(const QByteArray& data, const QString& title, const QString& lang, const QString& ext, bool announce = true);
     double demoProgress() const { return demoProgress_; }
     bool live() const { return engine_.isLive(); }
     bool playing() const { return engine_.playing(); }
@@ -213,6 +326,8 @@ public:
     double duration() const { return engine_.info().duration; }
     QString title() const {
         const QString t = QString::fromStdString(engine_.info().title);
+        if (!streamTitle_.isEmpty()) return streamTitle_;
+        if (retroActive_) return QString::fromStdString(engine_.info().title).section(": ", 1);   // "Capture: <game>"
         return engine_.info().videoCodec == "PipeWire" ? L("Screen share: window / screen", "Skærmdeling: vindue / skærm") : t;
     }
     QString mediaInfo() const;
@@ -244,6 +359,7 @@ public:
         return translateMessage(liveVk_->nvidiaVfgError());
     }
     QString upscalerError() const { return upError_; }
+    QString fsr4Path() const { return liveVk_ && s_.upscaler == veyamux::Upscaler::AmdFsr4 ? liveVk_->fsr4Path() : QString(); }
     bool fxaa() const { return s_.fxaa; }
     bool deflicker() const { return s_.deflicker; }
     bool retroTv() const { return s_.retroTv; }
@@ -389,8 +505,26 @@ public:
 
     QImage currentImage();
     void setGpuDevice(const QString& n) { gpuDevice_ = n; }
+    void setLowLatency(LowLatency* l) {
+        lowLatency_ = l;
+        if (l) l->setEnabled(QSettings().value("disp/lowLatency", false).toBool());
+        emit enhanceChanged();   // QML has already read lowLatencyMethod (empty) when this arrives
+    }
+    bool lowLatency() const { return lowLatency_ && lowLatency_->enabled(); }
+    void setLowLatencyOn(bool v) {
+        QSettings().setValue("disp/lowLatency", v);
+        if (lowLatency_) lowLatency_->setEnabled(v);
+        emit enhanceChanged();
+    }
+    QString lowLatencyMethod() const { return lowLatency_ ? lowLatency_->method() : QString(); }
+    void setScreenTiming(ScreenTiming* t) { screenTiming_ = t; }
     void setLiveVulkan(LiveVulkan* l) {
         liveVk_ = l;
+        if (l) { fsr4Dir_ = fsr4InstalledDir(); l->setFsr4Dir(fsr4Dir_); }
+        engine_.setFsr4Dir(fsr4Dir_.toStdString());
+        // QML has already read the properties that depend on the live path (hardware counters, FSR 4)
+        emit benchChanged();
+        emit fsr4Changed();
         if (l) {
             connect(l, &LiveVulkan::outputChanged, this, &PlayerBridge::frameReady);   // VideoItem re-syncs
             l->setSettings(s_);
@@ -439,7 +573,43 @@ public:
     Q_INVOKABLE QVariantList setupCheck();          // [{id, kind, title, detail, fix}] (PlayerBridgeSetup.cpp)
     Q_INVOKABLE void applySetupFix(const QString& id);
     Q_INVOKABLE QString perfReport();
-    Q_INVOKABLE void copyPerfReport();       // F6: notes this moment of the recording in "<recording>-markers.txt"
+    Q_INVOKABLE void copyPerfReport();
+    // --- VeyAmux Debug ---
+    bool debugBuild() const;
+    QString buildInfo() const;
+    Q_INVOKABLE QString saveReport(const QString& note);   // the full report as a Markdown file; returns its path
+    Q_INVOKABLE void openReportFolder();
+    Q_INVOKABLE void reportOnGitHub(const QString& note);  // a new GitHub issue with the summary (the file is attached by hand)
+    Q_INVOKABLE void copyReportPath();
+    Q_INVOKABLE void startBenchmark();
+    Q_INVOKABLE void stopBenchmark();
+    bool benchRunning() const { return bench_.running; }
+    QString benchText() const { return bench_.text; }
+    double benchProgress() const { return bench_.steps.empty() ? 0.0 : double(bench_.step) / double(bench_.steps.size()); }
+    QString lastReport() const { return lastReport_; }
+    // --- Find the best signal: plays each sensible mode of the card for a few seconds on this PC and measures what
+    // arrives (frame rate, evenness, broken pictures), the delay, CPU and GPU, MJPEG on the graphics card and on the
+    // CPU. The card's own list cannot say which mode this machine (AMD, Intel or NVIDIA, USB controller, CPU) handles best.
+    Q_INVOKABLE bool startSignalTest(const QString& path, const QString& audioSource);
+    Q_INVOKABLE void stopSignalTest();
+    Q_INVOKABLE bool useSignalResult(int row);            // starts that mode (and its MJPEG decoding)
+    Q_INVOKABLE bool toggleFavoriteSignal(int row);
+    bool signalTestRunning() const { return sig_.running; }
+    QString signalTestText() const { return sig_.text; }
+    double signalTestProgress() const { return sig_.cands.empty() ? 0.0 : double(sig_.i) / double(sig_.cands.size()); }
+    QVariantList signalTestResults() const;
+    void sampleSignalTest();   // test hook: made-up results, to show the dialog without a card
+    bool gpuCountersAvailable() const { return liveVk_ && liveVk_->countersAvailable(); }
+    bool gpuCounters() const { return gpuCounters_; }
+    void setGpuCounters(bool on);
+    Q_INVOKABLE QString gpuCounterText() const;   // averages since switched on (or the last benchmark step)
+    int fsr4State() const;
+    QString fsr4Text() const { return fsr4Text_; }
+    Q_INVOKABLE void installFsr4();
+    static QString fsr4InstalledDir();
+    Q_INVOKABLE QVariantList debugSwitches() const;        // [{env, title, detail, on}]
+    Q_INVOKABLE void setDebugSwitch(const QString& env, bool on);
+    bool debugRestartNeeded() const { return debugRestart_; }       // F6: notes this moment of the recording in "<recording>-markers.txt"
     int markers() const { return int(markers_.size()); }
     QString updateState() const { return updState_; }
     QString updateVersion() const { return updRelease_.version; }
@@ -481,12 +651,24 @@ public:
     }
     // Start VeyAmux when the capture card is plugged in (autostart watcher)
     Q_PROPERTY(bool autostart READ autostart WRITE setAutostart NOTIFY recChanged)
+    // a click / tap on the picture: 0 pause (a mouse click; a tap shows the controls), 1 only show the controls,
+    // 2 nothing. touchEnabled false: the touchscreen is ignored everywhere (issue #3: stray touches on a handheld)
+    Q_PROPERTY(int clickAction READ clickAction WRITE setClickAction NOTIFY inputPrefsChanged)
+    Q_PROPERTY(bool touchEnabled READ touchEnabled WRITE setTouchEnabled NOTIFY inputPrefsChanged)
+    int clickAction() const { return QSettings().value("ui/clickAction", 0).toInt(); }
+    void setClickAction(int a) { QSettings().setValue("ui/clickAction", a); emit inputPrefsChanged(); }
+    bool touchEnabled() const { return touchEnabled_; }
+    void setTouchEnabled(bool on) { touchEnabled_ = on; QSettings().setValue("ui/touch", on); emit inputPrefsChanged(); }
     bool autostart() const;
     void setAutostart(bool on);
 
 public slots:
     QVariantList captureDevices();
+    // [{label, favorite, recommended}]: the user's favourite signals first (last used on top), then the built-in order
     QVariantList captureModes(const QString& path);
+    // marks or unmarks a mode of the last list as a favourite; false when there are already maxFavoriteModes()
+    bool toggleFavoriteMode(int modeIndex);
+    int maxFavoriteModes() const;
     // A word on the chosen mode of the last captureModes() list: a compressed (MJPEG) mode where the card also has an
     // uncompressed one, and at which cost (after PushFPS 4.1). Empty when there is nothing to say.
     QString modeAdvice(int modeIndex) const;
@@ -498,6 +680,10 @@ public slots:
     void setAudioOutput(const QString& s) { QSettings().setValue("audio/sink", s); engine_.setAudioSink(s.toStdString()); emit audioChanged(); }
     bool normalize() const { return QSettings().value("audio/normalize", false).toBool(); }
     void setNormalize(bool v) { QSettings().setValue("audio/normalize", v); engine_.setNormalize(v); emit audioChanged(); }
+    bool surround() const { return QSettings().value("audio/surround", false).toBool(); }
+    void setSurround(bool v) { QSettings().setValue("audio/surround", v); engine_.setSurround(v); emit audioChanged(); }
+    int subtitleSize() const { return std::clamp(QSettings().value("subs/size", 1).toInt(), 0, 3); }
+    void setSubtitleSize(int v) { QSettings().setValue("subs/size", std::clamp(v, 0, 3)); emit subtitleStyleChanged(); }
     QString guessAudioSource(const QString& cardName);
     QString lastCaptureDevice() const;
     QString lastCaptureName() const { return QSettings().value("cap/name").toString(); }   // the card's name, for "continue"
@@ -510,7 +696,23 @@ public slots:
     bool screenCastAvailable() const { return veyamux::ScreenCastStream::available(); }
     bool openUrl(const QUrl& url);
     bool openPath(const QString& path);
+    // a stream from a media server (MediaLibrary.h): the headers carry the token, the URL does not
+    bool openStream(const QString& url, const QString& headers, const QString& title);
     void openDialog();
+    void closeMedia();                             // back to the start screen (or the page it came from)
+    // a game in an emulator core (GameLibrary.h, Libretro.h)
+    void openGame(const QString& core, const QString& rom, const QString& title, const QString& systemId, const QString& biosDir,
+                  bool resume = false);
+    void retroRewindHold(bool held);              // the keyboard's rewind key (held)
+    void retroSaveState();
+    void retroLoadState();
+    void retroReset();
+    void retroPause(bool paused);                  // while the menu is open
+    void retroNextDisc();
+    void setSubtitleTrack(int id);
+    void setAudioTrack(int id);
+    void cycleSubtitles();
+    void retroKey(const QString& key, bool down);  // the keyboard as a controller: "up" "down" "left" "right" "a" "b" "x" "y" "l" "r" "start" "select"
     void togglePlay();
     void play();
     void pause();
@@ -529,6 +731,9 @@ public slots:
     void demoPose(int pose);                       // -1: the next viewpoint
     void demoRelease();
     void demoPad(double lx, double ly, double rx, double ry, double lt, double rt, bool fast);
+    // gamescope: the pointer moved by VeyAmux itself (ignored by the window), and hiding it all but invisibly
+    bool syntheticMove() const;
+    void setPointerHidden(bool hidden);
 
     // ---- PlayStation Remote Play
     QVariantList psConsoles() const;
@@ -555,13 +760,68 @@ public slots:
     // does not answer the search. ps5: the console type, used only until it answers.
     Q_INVOKABLE bool psAddHost(const QString& address, bool ps5);
     Q_INVOKABLE void psRemoveHost(const QString& address);   // wakes the console if needed, then starts Remote Play
+    // Moonlight: a PC running Sunshine
+    QVariantList mlHosts() const;
+    QString mlPin() const { return mlPin_; }
+    QString mlPairingId() const { return mlPairingId_; }
+    int mlHeight() const;
+    void setMlHeight(int h);
+    int mlFps() const;
+    void setMlFps(int f);
+    bool mlHdr() const;
+    void setMlHdr(bool v);
+    Q_INVOKABLE void mlRefresh();                                  // the PCs' state and apps (when the window opens)
+    Q_INVOKABLE void mlAddHost(const QString& address);
+    Q_INVOKABLE void mlRemoveHost(const QString& id);
+    Q_INVOKABLE void mlPair(const QString& id);                    // shows mlPin until it is typed into Sunshine
+    Q_INVOKABLE void mlPlay(const QString& id, int appId, const QString& appName);
+    Q_INVOKABLE void mlQuitApp(const QString& id);
+    void mlResume(const QString& id);                              // the last app again (a restart from the menu)
+    // GeForce NOW
+    QString gfnState() const { return gfnState_; }
+    QString gfnMessage() const { return gfnMessage_; }
+    QString gfnCode() const { return gfnCode_; }
+    QString gfnUrl() const { return gfnUrl_; }
+    QString gfnUser() const { return gfnUser_; }
+    QVariantList gfnGames() const { return gfnGames_; }
+    int gfnProgress() const { return gfnProgress_; }
+    Q_INVOKABLE void gfnOpen();             // the tab is shown: the add-on, the core, the account
+    Q_INVOKABLE void gfnInstall();          // downloads the add-on
+    Q_INVOKABLE void gfnSignIn();           // a code to confirm on nvidia.com (phone or PC)
+    Q_INVOKABLE void gfnCancelSignIn();
+    Q_INVOKABLE void gfnSignOut();
+    Q_INVOKABLE void gfnRefresh();          // the library again
+    Q_INVOKABLE void gfnPlay(int index);    // a game of gfnGames
+    Q_INVOKABLE void gfnCancel();           // leaves the queue / ends the session
+    Q_INVOKABLE void gfnResumeOther();      // "conflict": takes up the session already running on the account
+    Q_INVOKABLE void gfnEndOther();         // "conflict": ends it, then starts the game asked for
+    // Xbox Cloud
+    QString xcState() const { return xcState_; }
+    QString xcMessage() const { return xcMessage_; }
+    int xcProgress() const { return xcProgress_; }
+    Q_INVOKABLE void xcOpen();              // the tab is shown
+    Q_INVOKABLE void xcInstall();           // downloads ungoogled-chromium
+    Q_INVOKABLE void xcSignIn();            // the browser, visible, on xbox.com/play (the Microsoft sign-in, once)
+    Q_INVOKABLE void xcPlay();              // the browser, headless, its tab as the source
     // the controller, PlayStation layout (Gamepad -> RemotePlay); idle while the menu is open
     void psPad(quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
+    void psPlayer(int player, quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
 
 signals:
     void nvidiaInstallChanged();
+    void closing();                     // the video is about to be closed or replaced (its position is still there)
+    void subtitlesChanged();
+    void inputPrefsChanged();
+    void retroDiscChanged();
+    void retroOptionsChanged();
+    void subtitleStyleChanged();
+    void startPageChanged();
+    void playersReset();                // a game starts: the controllers' next presses decide the players
+    void subtitleChanged();
     void updateChanged();
     void psChanged();
+    void gfnChanged();
+    void xcChanged();
     void psRumble(int low, int high);
     void demoChanged();
     void languageChanged();
@@ -583,6 +843,9 @@ signals:
     void recChanged();
     void overlayChanged();
     void overlayTick();
+    void benchChanged();
+    void fsr4Changed();
+    void signalTestChanged();
     void recTick();
 
 private:
@@ -608,6 +871,16 @@ private:
     QString gpuName_, status_, perf_;
     bool lastPlaying_ = false;
     bool demoActive_ = false;
+    bool retroActive_ = false;
+    quint32 retroKeys_ = 0;
+    bool touchEnabled_ = QSettings().value("ui/touch", true).toBool();
+    int retroDiscs_ = 0, retroDisc_ = 0;
+    QString retroSystem_;
+    bool retroRewindKey_ = false;
+    std::vector<std::pair<int, int>> retroMap_;   // libretro button -> controller button, for this system (empty: the usual)
+    void loadRetroMap();
+    bool retroRewinding_ = false;
+    QString retroCoreRunning_;         // the emulator of the game running (its file name without _libretro.so)      // L2 held for rewind (with hysteresis)
     double demoProgress_ = 0;
     int demoPose_ = 0;
     std::vector<veyamux::CaptureMode> lastModes_;
@@ -626,12 +899,177 @@ private:
     veyamux::ScreenCastPortal* portal_ = nullptr;
     QString scAudio_;
     bool startCapture(const QString& path, const veyamux::CaptureMode& mode, const QString& audioSource);
+    void restoreCaptureAfterBench(const QString& device, const veyamux::CaptureMode& mode, const QString& audio, int attempt);
     // Remote Play: one background task at a time (network, registration, wake-up)
     QString psBusy_, psMessage_;
     bool psMessageError_ = false;
     std::thread psWorker_;
-    std::shared_ptr<std::atomic<bool>> psQuit_ = std::make_shared<std::atomic<bool>>(false);   // VeyAmux is closing
+    // Background threads (Remote Play, updates, the lsfg-vk download) hand their results to the UI through this. Once
+    // VeyAmux is closing nothing more is posted, and posting and closing never overlap (the lock), so a result can
+    // never reach a PlayerBridge that is being destroyed.
+    struct UiGate {
+        std::atomic<bool> closing{false};
+        std::mutex m;
+        bool load() const { return closing.load(); }
+        void close() { std::lock_guard l(m); closing = true; }
+        template <class F> void post(QObject* to, F&& f) {
+            std::lock_guard l(m);
+            if (!closing) QMetaObject::invokeMethod(to, std::forward<F>(f), Qt::QueuedConnection);
+        }
+    };
+    bool gamescope_ = false, pointerHidden_ = false;
+    // the benchmark: one step = settings for a few seconds, measured (PlayerBridgeDebug.cpp)
+    struct BenchStep {
+        QString section, name;
+        std::function<void(veyamux::EnhanceSettings&)> set;
+        bool lowRes = false;        // runs on the card's 1080p mode (upscaling a 4K card's picture would make 8K)
+        bool moreFrames = false;    // frame generation: the frame rate is meant to rise
+        int lowLatency = -1;        // AMD Anti-Lag / NVIDIA Reflex: -1 as set, 0 off, 1 on
+    };
+    struct BenchRow {
+        QString section, name, source, threads, flag;
+        double fps = 0, frameMs = 0, jitter = 0, p99 = 0, delay = 0, gpu = 0, cpu = 0, rssMb = 0;
+        double screen = -1;         // capture -> on screen (ScreenTiming), -1 when not measured
+        std::array<double, veyamux::GpuTimer::kStages> stages{};
+        int samples = 0, gpuFrames = 0;
+        QString counters;           // hardware counters (when switched on): "name=value unit; .."
+    };
+    struct Bench {
+        bool running = false;
+        std::vector<BenchStep> steps;
+        size_t step = 0;
+        veyamux::EnhanceSettings saved;
+        QString text, source;
+        QStringList notes;              // what was left out and why
+        std::vector<BenchRow> rows;
+        BenchRow cur;
+        double t0 = 0;                  // ms (steady clock) when the current phase began
+        long long cpuTicks0 = 0;
+        std::map<int, std::pair<QString, long long>> threads0;   // tid -> (name, ticks) when measuring began
+        QTimer* timer = nullptr;
+        int phase = 0;                  // 0 prepare (every step briefly, so shaders are built), 1 settle, 2 measure, 3 source restart
+        size_t prep = 0;                // the step being prepared
+        bool retried = false;           // this step was measured again because it looked wrong
+        bool onLowRes = false;          // the card runs its 1080p mode now
+        int switchTries = 0;
+        double refFps = 0, refJitter = 0;
+        veyamux::CaptureMode savedMode, lowMode;
+        QString device, audio;
+        QString csv;
+    } bench_;
+    QString lastReport_;
+    LowLatency* lowLatency_ = nullptr;
+    ScreenTiming* screenTiming_ = nullptr;   // VeyAmux Debug: capture -> on screen (VEYAMUX_SCREEN_TIMING=1)
+    bool gpuCounters_ = false;
+    bool fsr4Busy_ = false;
+    QString fsr4Text_;
+    QString fsr4Dir_;   // the installed add-on (empty: none)
+    struct SigCand { veyamux::CaptureMode mode; int decode = 0; };   // decode: 0 not MJPEG, 1 graphics card, 2 CPU
+    struct SigRow {
+        veyamux::CaptureMode mode;
+        int decode = 0;
+        QString decodePath, flag;      // flag: why it was not measured / did not keep up
+        double nominal = 0, fps = 0, content = 0, jitter = 0, delay = 0, cpu = 0, gpu = 0, decodeMs = 0, copyMs = 0, corruptPct = 0, score = 0;
+        int drops = 0;
+        bool measured = false, keepsUp = false;
+        QStringList tags;              // Recommended, Least delay, Smoothest, Sharpest
+    };
+    struct SigTest {
+        bool running = false;
+        std::vector<SigCand> cands;
+        size_t i = 0;
+        int phase = 0;                 // 0 start the mode, 1 settle, 2 measure
+        double t0 = 0;
+        int tries = 0;
+        QString path, audio, text;
+        bool hadCapture = false;
+        veyamux::CaptureMode savedMode;
+        QString savedDevice, savedAudio;
+        std::vector<SigRow> rows;
+        QTimer* timer = nullptr;
+        long long cpu0 = 0;
+        uint64_t del0 = 0, cor0 = 0;
+        double delaySum = 0;
+        int delayN = 0;
+        double content = 0;            // the game's own frame rate during the test (0 = not measured)
+        int decodeOverride = -1;       // while testing: the MJPEG decoding startCapture uses instead of the setting
+    } sig_;
+    void signalTick();
+    void finishSignalTest(bool restore);
+    static QString captureModeKey(const veyamux::CaptureMode& m);
+    bool debugRestart_ = false;
+    void benchTick();
+    void benchApplyStep();
+    void finishBenchmark();
+    void stopBenchmark(bool save);
+    QString benchTable() const;
+    QString paceSummary();
+    QElapsedTimer nudgeUntil_;
+    std::shared_ptr<UiGate> psQuit_ = std::make_shared<UiGate>();   // VeyAmux is closing
     QTimer* psTimer_ = nullptr;     // refreshes the console list while searching
+    // Moonlight: the hosts (as last seen), their apps, the PIN of a pairing under way
+    struct MlHostState;
+    std::vector<std::shared_ptr<MlHostState>> mlHosts_;
+    bool mlLoaded_ = false;
+    QString mlPin_, mlPairingId_;
+    void mlLoad();
+    void mlSave(const MlHostState& h);
+    void mlEnsureIdentity();
+    // GeForce NOW: OpenNOW's core as a child process (newline-delimited JSON on stdin/stdout)
+    QString gfnState_ = "missing", gfnMessage_, gfnCode_, gfnUrl_, gfnUser_, gfnAttempt_;
+    QVariantList gfnGames_;
+    QList<QJsonObject> gfnGameData_;   // the library as the core sent it (the variants)
+    int gfnProgress_ = 0;
+    QProcess* gfnCore_ = nullptr;
+    QByteArray gfnBuf_;
+    int gfnSeq_ = 0;
+    QHash<QString, std::function<void(bool ok, const QJsonObject& result, const QString& message)>> gfnPending_;
+    QString gfnCaps_;                   // the streamer's capabilities (JSON) for session.create
+    QJsonObject gfnSession_;            // the session being started / streamed
+    QString gfnPrepared_;               // the session whose stream was prepared (once)
+    QJsonObject gfnScope_;
+    QString gfnTitle_;
+    QTimer* gfnPollTimer_ = nullptr;
+    QTimer* gfnSignInTimer_ = nullptr;
+    void gfnSet(const QString& state, const QString& message = {});
+    void gfnStartCore();
+    void gfnRequest(const QString& method, const QJsonObject& params, std::function<void(bool, const QJsonObject&, const QString&)> done, int timeoutMs = 30000);
+    void gfnRead();
+    void gfnAfterHello();
+    void gfnLoadLibrary();
+    void gfnLibraryPage(const QJsonObject& from);
+    void gfnPoll();
+    void gfnPrepare();
+    void gfnEndSession();
+    // a session already running on the account (another device, or one left behind): taken up or ended first
+    QJsonObject gfnPendingCreate_;      // session.create's parameters for the game asked for
+    QJsonObject gfnOther_;              // the running session found
+    bool gfnOtherIsActive_ = false;     // it is the core's own active session (taken up by polling, ended by stop)
+    QString gfnLastCode_;               // the core's error code of the last failed request
+    QHash<QString, QString> gfnMethods_; // request id -> method (for the log)
+    int gfnPollFailures_ = 0;
+    void gfnCreate(bool afterFailure);
+    void gfnFindRunning(const QString& failure);
+    void gfnFindRemote(const QString& failure);
+    void gfnClaim(const QJsonObject& s);
+    // the free tier's ads while in the queue: played in VeyAmux's own player, reported to the core
+    QString gfnAdId_;                   // the ad playing now (empty: none)
+    QSet<QString> gfnAdsDone_;          // ads of this session already finished or cancelled
+    bool gfnAdClosing_ = false;         // VeyAmux closes the ad itself (finished): no cancel
+    bool gfnAdPaused_ = false;
+    bool gfnAdStarted_ = false;         // "start" reported (pause / resume only after it)
+    void gfnPlayAd(const QJsonObject& ad);
+    void gfnReportAd(const QString& action, const QString& cancelReason = {});
+    // Xbox Cloud: the browser
+    QString xcState_ = "missing", xcMessage_;
+    int xcProgress_ = 0;
+    QProcess* xcBrowser_ = nullptr;
+    bool xcStopping_ = false;
+    void xcSet(const QString& state, const QString& message = {});
+    bool xcWriteExtension(int port, const QString& token, QString& dir, bool signin = false);
+    void xcWatchPage();
+    QStringList xcCommonArgs() const;
+    void xcStopBrowser();
     QVariantList psSeen_;           // last discovery result
     void psRun(const QString& busy, std::function<void(QString& message, bool& error)> work, std::function<void()> done = {});
     void psSay(const QString& message, bool error);
@@ -640,7 +1078,22 @@ private:
     void updateDisplayIdle();
     DisplayIdleInhibitor displayIdle_;
     QPointer<QWindow> window_;
-    QString openFile_;              // the video file that is open (to reopen it after a restart)
+    QString openFile_;
+    QString streamTitle_;           // a media server's name for the video that is open
+    bool openMedia(const QString& path, const QString& headers);
+    void pollRetroMessage();
+    void subtitlesOpened(const QString& path);
+    void pickSubtitles();
+    void updateSubtitle();
+    QString subText_, subImageUrl_;
+    QRectF subBox_;
+    double subAspect_ = 16.0 / 9.0;
+    quint64 subCueId_ = ~0ull;
+    int subFileNo_ = 0;
+    QString lastPath_, lastHeaders_;          // the open file / stream, for opening it again with another sound track
+    bool reopening_ = false;
+    struct SubData { QByteArray data; QString title, lang, ext; };
+    QList<SubData> subData_;                  // subtitles added from a server (added again after a reopen)              // the video file that is open (to reopen it after a restart)
     bool lsfgOffPending_ = false;   // a restart without lsfg-vk is on its way
     bool lsfgHighNoticed_ = false;  // the 120 Hz hint for Lossless Scaling was shown
     int overRefreshTicks_ = 0;      // 100 ms ticks the output was above the screen's refresh rate (or back below it)
@@ -656,6 +1109,7 @@ private:
     QImage compareLabel(const QString& text, bool accent) const;
     veyamux::CaptureMode curMode_;   // the capture card mode in use (fourcc 0: none / not a card)
     QString curDevice_, curAudio_;
+    QString lastCaptureError_;   // why the last capture did not start (benchmark, report)
     QString gpuDevice_;              // the Vulkan device's name (performance report)
     bool overRefreshNoticed_ = false;
     void checkOverRefresh();

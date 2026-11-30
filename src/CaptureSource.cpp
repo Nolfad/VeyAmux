@@ -1,16 +1,22 @@
 #include "CaptureSource.h"
 #include "DemoSource.h"
+#include "Libretro.h"
 #include "RemotePlay.h"
+#include "Moonlight.h"
+#include "Gfn.h"
+#include "Xcloud.h"
 #include "ScreenCast.h"
 #include <cstdio>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 #include <algorithm>
+#include <immintrin.h>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -189,6 +195,11 @@ std::vector<CaptureMode> listCaptureModes(const std::string& path) {
         }
     }
     ::close(fd);
+    orderCaptureModes(modes);
+    return modes;
+}
+
+void orderCaptureModes(std::vector<CaptureMode>& modes) {
     std::stable_sort(modes.begin(), modes.end(), [](const CaptureMode& a, const CaptureMode& b) {
         const bool ah = a.fps >= 50, bh = b.fps >= 50;
         if (ah != bh) return ah;
@@ -200,7 +211,55 @@ std::vector<CaptureMode> listCaptureModes(const std::string& path) {
         if (ap != bp) return bp;
         return !compressed(a.fourcc) && compressed(b.fourcc);
     });
-    return modes;
+    // First (the default, marked ★): the largest picture the card sends uncompressed, at its highest rate (on a
+    // 4K card typically 4K NV12 at 30 fps: sharpest, no decoding, least delay). Right below it: the same size at a
+    // higher rate, compressed if need be (4K MJPEG at 60 fps), for 60 fps games.
+    auto pixels = [](const CaptureMode& m) { return long(m.w) * m.h; };
+    auto raw = [](const CaptureMode& m) { return !compressed(m.fourcc) && m.fourcc != V4L2_PIX_FMT_P010; };
+    int first = -1;
+    for (int i = 0; i < int(modes.size()); ++i) {
+        if (!raw(modes[size_t(i)])) continue;
+        const auto& m = modes[size_t(i)];
+        if (first < 0 || pixels(m) > pixels(modes[size_t(first)]) ||
+            (pixels(m) == pixels(modes[size_t(first)]) && m.fps > modes[size_t(first)].fps + 0.5) ||
+            // same size and rate: NV12 (12 bits a pixel) before YUYV/UYVY (16): less USB and less to upload
+            (pixels(m) == pixels(modes[size_t(first)]) && std::abs(m.fps - modes[size_t(first)].fps) <= 0.5 &&
+             m.fourcc == V4L2_PIX_FMT_NV12 && modes[size_t(first)].fourcc != V4L2_PIX_FMT_NV12)) first = i;
+    }
+    if (first >= 0) {
+        const CaptureMode top = modes[size_t(first)];
+        modes.erase(modes.begin() + first);
+        int second = -1;
+        for (int i = 0; i < int(modes.size()); ++i) {
+            const auto& m = modes[size_t(i)];
+            if (m.w != top.w || m.h != top.h || m.fps <= top.fps + 0.5 || m.fourcc == V4L2_PIX_FMT_P010) continue;
+            if (second < 0 || m.fps > modes[size_t(second)].fps + 0.5) second = i;   // the sort put the best format first
+        }
+        if (second >= 0) {
+            const CaptureMode next = modes[size_t(second)];
+            modes.erase(modes.begin() + second);
+            modes.insert(modes.begin(), next);
+        }
+        // between them: 1080p uncompressed at the same rate (a quarter of the USB traffic, so much less delay; VeyAmux
+        // can enlarge it again)
+        if (top.h > 1080) {
+            int mid = -1;
+            for (int i = 0; i < int(modes.size()); ++i) {
+                const auto& m = modes[size_t(i)];
+                if (m.h != 1080 || !raw(m)) continue;
+                const auto score = [&](const CaptureMode& x) {   // same rate as the top first, then NV12
+                    return (std::abs(x.fps - top.fps) <= 0.5 ? 2 : 0) + (x.fourcc == V4L2_PIX_FMT_NV12 ? 1 : 0);
+                };
+                if (mid < 0 || score(m) > score(modes[size_t(mid)])) mid = i;
+            }
+            if (mid >= 0) {
+                const CaptureMode m = modes[size_t(mid)];
+                modes.erase(modes.begin() + mid);
+                modes.insert(modes.begin(), m);   // ahead of the faster variant
+            }
+        }
+        modes.insert(modes.begin(), top);
+    }
 }
 
 // ------------------------------------------------------------------ FrameConverter
@@ -209,6 +268,10 @@ FrameConverter::FrameConverter() = default;
 FrameConverter::~FrameConverter() {
     sws_freeContext(sws_);
     if (mjpeg_) avcodec_free_context(&mjpeg_);
+    if (hwDec_) avcodec_free_context(&hwDec_);
+    av_buffer_unref(&hwDevice_);
+    av_frame_free(&hwFrame_);
+    av_frame_free(&swFrame_);
     av_frame_free(&frame_);
     av_packet_free(&pkt_);
 }
@@ -239,9 +302,16 @@ bool FrameConverter::convert(const uint8_t* data, size_t size, std::vector<uint8
     int range = fullRange_ ? 1 : 0;
     int w = w_, h = h_;
     if (mjpeg_) {
-        pkt_->data = const_cast<uint8_t*>(data);
+        // FFmpeg may read up to AV_INPUT_BUFFER_PADDING_SIZE bytes past a packet; the driver's buffer has no such
+        // padding, so the JPEG is copied into one that does
+        if (size == 0 || size > size_t(INT32_MAX) - AV_INPUT_BUFFER_PADDING_SIZE) { error = "Corrupt MJPEG frame"; return false; }
+        packet_.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);
+        std::memcpy(packet_.data(), data, size);
+        std::memset(packet_.data() + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt_->data = packet_.data();
         pkt_->size = int(size);
         if (avcodec_send_packet(mjpeg_, pkt_) < 0 || avcodec_receive_frame(mjpeg_, frame_) < 0) {
+            ++corrupt_;
             error = "Corrupt MJPEG frame";
             return false;
         }
@@ -251,6 +321,10 @@ bool FrameConverter::convert(const uint8_t* data, size_t size, std::vector<uint8
     } else {
         fmt = pixFmtFor(fourcc_);
         const int bpl = stride_;
+        // every plane must lie inside what the card delivered
+        size_t need = size_t(bpl) * h;
+        if (fourcc_ == V4L2_PIX_FMT_NV12 || fourcc_ == V4L2_PIX_FMT_P010 || fourcc_ == V4L2_PIX_FMT_YUV420) need = need * 3 / 2;
+        if (bpl <= 0 || w <= 0 || h <= 0 || size < need) { error = "Incomplete frame from the capture card"; return false; }
         switch (fourcc_) {
         case V4L2_PIX_FMT_NV12:
         case V4L2_PIX_FMT_P010:
@@ -275,6 +349,170 @@ bool FrameConverter::convert(const uint8_t* data, size_t size, std::vector<uint8
     return true;
 }
 
+namespace {
+AVPixelFormat gHwFmt = AV_PIX_FMT_NONE;   // the format the hardware decoder being opened hands out
+AVPixelFormat pickHw(AVCodecContext*, const AVPixelFormat* fmts) {
+    for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == gHwFmt) return *p;
+    return AV_PIX_FMT_NONE;   // no hardware path for this picture: the decode fails and the CPU takes over
+}
+// Copies rows out of memory the CPU reads slowly: a picture the graphics card maps for reading sits in write-combined
+// (uncached) memory, where ordinary loads crawl (~1-2 GB/s, 8+ ms for one 4K picture). SSE4.1 streaming loads
+// (MOVNTDQA) read it at full speed.
+__attribute__((target("sse4.1"))) void streamCopySse41(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m128i a = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + i)));
+        const __m128i b = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + i + 16)));
+        const __m128i c = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + i + 32)));
+        const __m128i d = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + i + 48)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), a);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16), b);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32), c);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48), d);
+    }
+    if (i < n) std::memcpy(dst + i, src + i, n - i);
+}
+void copyRow(uint8_t* dst, const uint8_t* src, size_t n, bool uncached) {
+    static const bool sse41 = __builtin_cpu_supports("sse4.1");
+    if (uncached && sse41 && (reinterpret_cast<uintptr_t>(src) & 15) == 0) streamCopySse41(dst, src, n);
+    else std::memcpy(dst, src, n);
+}
+// NV12 from a decoded picture: NV12 as is, 4:2:0 / 4:2:2 planar (JPEG's own formats) with the chroma interleaved
+// (4:2:2 averaged down to 4:2:0). False for anything else.
+bool toNv12(const AVFrame* f, std::vector<uint8_t>& out, int& stride, bool uncached = false) {
+    const int w = f->width & ~1, h = f->height & ~1;
+    if (w <= 0 || h <= 0) return false;
+    const auto fmt = AVPixelFormat(f->format);
+    const bool nv12 = fmt == AV_PIX_FMT_NV12;
+    const bool p420 = fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV420P;
+    const bool p422 = fmt == AV_PIX_FMT_YUVJ422P || fmt == AV_PIX_FMT_YUV422P;
+    if (!nv12 && !p420 && !p422) return false;
+    stride = w;
+    out.resize(size_t(w) * h * 3 / 2);
+    for (int y = 0; y < h; ++y) copyRow(out.data() + size_t(y) * w, f->data[0] + size_t(y) * f->linesize[0], size_t(w), uncached);
+    uint8_t* uv = out.data() + size_t(w) * h;
+    const int cw = w / 2;
+    for (int y = 0; y < h / 2; ++y) {
+        uint8_t* d = uv + size_t(y) * w;
+        if (nv12) { copyRow(d, f->data[1] + size_t(y) * f->linesize[1], size_t(w), uncached); continue; }
+        const int r0 = p422 ? 2 * y : y, r1 = p422 ? 2 * y + 1 : y;
+        const uint8_t* u0 = f->data[1] + size_t(r0) * f->linesize[1];
+        const uint8_t* v0 = f->data[2] + size_t(r0) * f->linesize[2];
+        const uint8_t* u1 = f->data[1] + size_t(r1) * f->linesize[1];
+        const uint8_t* v1 = f->data[2] + size_t(r1) * f->linesize[2];
+        for (int x = 0; x < cw; ++x) {
+            d[2 * x] = uint8_t((u0[x] + u1[x] + 1) >> 1);
+            d[2 * x + 1] = uint8_t((v0[x] + v1[x] + 1) >> 1);
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool FrameConverter::openHw() {
+    hwTried_ = true;
+    const AVCodec* c = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+    if (!c) return false;
+    struct Try { AVHWDeviceType type; const char* name; };
+    // VA-API: AMD and Intel (and the graphics card VEYAMUX_VAAPI_DEVICE names); CUDA: NVIDIA's NVDEC
+    for (const Try& t : {Try{AV_HWDEVICE_TYPE_VAAPI, "VA-API"}, Try{AV_HWDEVICE_TYPE_CUDA, "NVDEC"}}) {
+        AVPixelFormat fmt = AV_PIX_FMT_NONE;
+        for (int i = 0;; ++i) {
+            const AVCodecHWConfig* cfg = avcodec_get_hw_config(c, i);
+            if (!cfg) break;
+            if (cfg->device_type == t.type && (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) { fmt = cfg->pix_fmt; break; }
+        }
+        if (fmt == AV_PIX_FMT_NONE) continue;   // this FFmpeg has no such path for MJPEG
+        const char* dev = t.type == AV_HWDEVICE_TYPE_VAAPI ? std::getenv("VEYAMUX_VAAPI_DEVICE") : nullptr;
+        AVBufferRef* device = nullptr;
+        if (av_hwdevice_ctx_create(&device, t.type, dev, nullptr, 0) < 0) continue;
+        AVCodecContext* ctx = avcodec_alloc_context3(c);
+        ctx->hw_device_ctx = av_buffer_ref(device);
+        ctx->get_format = pickHw;
+        ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        gHwFmt = fmt;
+        if (avcodec_open2(ctx, c, nullptr) < 0) { avcodec_free_context(&ctx); av_buffer_unref(&device); continue; }
+        hwDec_ = ctx;
+        hwDevice_ = device;
+        hwFrame_ = av_frame_alloc();
+        swFrame_ = av_frame_alloc();
+        path_ = t.type == AV_HWDEVICE_TYPE_VAAPI ? 1 : 2;
+        std::fprintf(stderr, "MJPEG: decoded on the graphics card (%s)\n", t.name);
+        return true;
+    }
+    return false;
+}
+
+bool FrameConverter::decodeNv12(const uint8_t* data, size_t size, std::vector<uint8_t>& nv12, int& w, int& h, int& stride,
+                                bool& fullRange, bool* unsupported, std::string& error) {
+    if (unsupported) *unsupported = false;
+    if (!mjpeg_) { if (unsupported) *unsupported = true; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (size == 0 || size > size_t(INT32_MAX) - AV_INPUT_BUFFER_PADDING_SIZE) { ++corrupt_; error = "Corrupt MJPEG frame"; return false; }
+    packet_.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    std::memcpy(packet_.data(), data, size);
+    std::memset(packet_.data() + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    pkt_->data = packet_.data();
+    pkt_->size = int(size);
+    if (mjpegMode_ != kMjpegCpu && !hwTried_) openHw();
+    bool done = false;
+    if (hwDec_ && !hwFailed_ && mjpegMode_ != kMjpegCpu) {
+        // the graphics card: decode, then fetch the picture as NV12
+        const bool decoded = avcodec_send_packet(hwDec_, pkt_) >= 0 && avcodec_receive_frame(hwDec_, hwFrame_) >= 0;
+        const auto t1 = std::chrono::steady_clock::now();
+        av_frame_unref(swFrame_);
+        if (decoded && hwFrame_->format == gHwFmt) {
+            // Read the picture where it lies (mapped, one copy with streaming loads) rather than have FFmpeg copy it
+            // into a frame of its own first (two copies, the first with slow loads from uncached memory). NVDEC and
+            // drivers that cannot map fall back to the transfer.
+            bool mapped = false;
+            if (!noMap_) {
+                swFrame_->format = AV_PIX_FMT_NONE;
+                mapped = av_hwframe_map(swFrame_, hwFrame_, AV_HWFRAME_MAP_READ) == 0;
+                if (!mapped) { av_frame_unref(swFrame_); noMap_ = true; }
+            }
+            if (mapped || av_hwframe_transfer_data(swFrame_, hwFrame_, 0) == 0) {
+                swFrame_->width = hwFrame_->width; swFrame_->height = hwFrame_->height;
+                done = toNv12(swFrame_, nv12, stride, mapped);
+                fullRange = hwFrame_->color_range != AVCOL_RANGE_MPEG;   // JPEG is full range unless flagged
+                w = swFrame_->width & ~1; h = swFrame_->height & ~1;
+            }
+            av_frame_unref(swFrame_);
+            if (done) {
+                const double c = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+                const double old = copyMs_.load();
+                copyMs_ = old <= 0 ? c : old + 0.1 * (c - old);
+                mapped_ = mapped;
+            }
+        }
+        av_frame_unref(hwFrame_);
+        // A picture the graphics card cannot decode or hand over goes to the CPU. If the CPU manages what the card
+        // did not three times running, the card cannot do this card's JPEGs: the CPU decodes from then on.
+        if (done) hwMisses_ = 0;
+    }
+    if (!done) {
+        if (avcodec_send_packet(mjpeg_, pkt_) < 0 || avcodec_receive_frame(mjpeg_, frame_) < 0) {
+            ++corrupt_;   // neither could decode it: the card sent a broken picture
+            error = "Corrupt MJPEG frame";
+            return false;
+        }
+        if (hwDec_ && !hwFailed_ && mjpegMode_ != kMjpegCpu && ++hwMisses_ >= 3) {
+            hwFailed_ = true;
+            std::fprintf(stderr, "MJPEG: the graphics card cannot decode this card's pictures; decoding on the CPU\n");
+        }
+        done = toNv12(frame_, nv12, stride);
+        fullRange = frame_->color_range != AVCOL_RANGE_MPEG;
+        w = frame_->width & ~1; h = frame_->height & ~1;
+        if (!done) { if (unsupported) *unsupported = true; return false; }
+        path_ = 3;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double old = decodeMs_.load();
+    decodeMs_ = old <= 0 ? ms : old + 0.1 * (ms - old);
+    return true;
+}
+
 // ------------------------------------------------------------------ CaptureSource
 
 CaptureSource::CaptureSource() = default;
@@ -287,12 +525,25 @@ bool CaptureSource::open(const std::string& path, const CaptureMode& mode, std::
     rawCompare_.reset();
     newSinceDelivered_ = true;
     if (isRemotePlay(path)) {
-        auto s = std::make_unique<remoteplay::Stream>();
+        std::unique_ptr<NetStream> s;
+        if (isMoonlight(path)) s = std::make_unique<moonlight::Stream>();
+        else if (isGfn(path)) s = std::make_unique<gfn::Stream>();
+        else if (isXcloud(path)) s = std::make_unique<xcloud::Stream>();
+        else s = std::make_unique<remoteplay::Stream>();
         if (!s->open(path, error)) return false;
         w_ = s->width(); h_ = s->height(); fps_ = s->fps();
         card_ = s->name();
         fourcc_ = 0;
         ps_ = std::move(s);
+        return true;
+    }
+    if (isRetro(path)) {
+        auto g = std::make_unique<retro::Stream>();
+        if (!g->open(error)) return false;
+        w_ = g->width(); h_ = g->height(); fps_ = g->fps();
+        card_ = g->name();
+        fourcc_ = 0;
+        retro_ = std::move(g);
         return true;
     }
     if (isDemo(path)) {
@@ -348,6 +599,8 @@ bool CaptureSource::open(const std::string& path, const CaptureMode& mode, std::
     fourcc_ = mode.fourcc;
     rawStride_ = int(fmt.fmt.pix.bytesperline);
     if (rawStride_ <= 0) rawStride_ = fourcc_ == V4L2_PIX_FMT_NV12 ? w_ : w_ * 2;   // NV12 1, P010/YUYV/UYVY 2 bytes per luma
+    // YUV from a card is limited range (16-235) unless the driver says otherwise
+    fullRange_ = fmt.fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE;
 
     v4l2_streamparm parm{};
     parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -356,11 +609,12 @@ bool CaptureSource::open(const std::string& path, const CaptureMode& mode, std::
         fps_ = double(parm.parm.capture.timeperframe.denominator) / parm.parm.capture.timeperframe.numerator;
     else fps_ = mode.fps;
 
-    if (!conv_.init(mode.fourcc, w_, h_, int(fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : w_ * 2), error)) { close(); return false; }
+    if (!conv_.init(mode.fourcc, w_, h_, rawStride_, error)) { close(); return false; }
+    conv_.setFullRange(fullRange_);
 
     v4l2_requestbuffers req{};
     // 6: the renderer may hold two (the newest and the one on screen) without starving the card
-    req.count = 6; req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; req.memory = V4L2_MEMORY_MMAP;
+    req.count = 8; req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd_, VIDIOC_REQBUFS, &req) != 0 || req.count < 2) { error = "The device does not support memory-mapped streaming"; close(); return false; }
     bufs_.resize(req.count);
     for (uint32_t i = 0; i < req.count; ++i) {
@@ -389,6 +643,7 @@ void CaptureSource::close() {
     sc_.reset();
     demo_.reset();
     ps_.reset();
+    retro_.reset();
     if (fd_ < 0) return;
     if (map_) { std::lock_guard l(map_->m); map_->live = false; }   // buffers still held are not queued again
     if (streaming_) { int type = V4L2_BUF_TYPE_VIDEO_CAPTURE; xioctl(fd_, VIDIOC_STREAMOFF, &type); streaming_ = false; }
@@ -397,6 +652,8 @@ void CaptureSource::close() {
     bufs_.clear();
     ::close(fd_);
     fd_ = -1;
+    std::lock_guard l(arrM_);
+    lastArrival_ = {};   // the gap across a reopen is not the card's rhythm
 }
 
 namespace {
@@ -445,6 +702,15 @@ bool CaptureSource::dequeueNewest(v4l2_buffer& held, std::string& error) {
             error = std::string("VIDIOC_DQBUF: ") + std::strerror(errno);
             return false;
         }
+        ++delivered_n_;                                     // every picture the card sent (also ones skipped for latency)
+        if (b.flags & V4L2_BUF_FLAG_ERROR) ++badBuffers_;   // the driver marked it broken (USB trouble)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard l(arrM_);
+            if (lastArrival_.time_since_epoch().count() && arrivals_.size() < 2400)
+                arrivals_.push_back(std::chrono::duration<double, std::milli>(now - lastArrival_).count());
+            lastArrival_ = now;
+        }
         probeRaw(b);                                    // every delivered frame, including ones dropped for latency
         if (got) xioctl(fd_, VIDIOC_QBUF, &held);      // a newer frame exists: hand the stale buffer straight back
         held = b;
@@ -458,7 +724,14 @@ CaptureSource::Result CaptureSource::read(std::vector<uint8_t>& rgba, int timeou
     if (ps_) {
         RawFrame f;
         const auto r = ps_->readLatest(f, timeoutMs, error);
-        if (r != remoteplay::Stream::Result::Frame) return r == remoteplay::Stream::Result::Timeout ? Result::Timeout : Result::Error;
+        if (r != NetStream::Result::Frame) return r == NetStream::Result::Timeout ? Result::Timeout : Result::Error;
+        if (f.fmt == RawFrame::RGBA) {   // GeForce NOW: already RGBA
+            w_ = f.w; h_ = f.h;
+            rgba.swap(f.data);
+            lastRepeat_ = false;
+            probeRgba(rgba);
+            return Result::Frame;
+        }
         const int fmt = int(f.fmt);
         if (f.w != psConvW_ || f.h != psConvH_ || fmt != psConvFmt_) {
             if (!psConv_.init(f.fmt == RawFrame::P010 ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12, f.w, f.h, f.stride, error)) return Result::Error;
@@ -468,6 +741,16 @@ CaptureSource::Result CaptureSource::read(std::vector<uint8_t>& rgba, int timeou
         if (!psConv_.convert(f.data.data(), f.data.size(), rgba, error)) return Result::Timeout;
         lastRepeat_ = false;
         probeRgba(rgba);
+        return Result::Frame;
+    }
+    if (retro_) {
+        RawFrame f;
+        const auto r = retro_->readLatest(f, timeoutMs, error);
+        if (r != retro::Stream::Result::Frame) return r == retro::Stream::Result::Timeout ? Result::Timeout : Result::Error;
+        w_ = f.w; h_ = f.h;
+        lastRepeat_ = false;
+        probe_.feed(f.data.data() + 1, f.w, f.h, f.stride, 4, f.captured);
+        rgba.swap(f.data);
         return Result::Frame;
     }
     if (demo_) {
@@ -515,15 +798,25 @@ CaptureSource::Result CaptureSource::readLatest(RawFrame& out, int timeoutMs, st
     out.hold.reset();   // a driver buffer this (recycled) frame still held goes back to the card
     out.ext = nullptr;
     out.extSize = 0;
+    out.fullRange = false;
     if (ps_) {
         out.repeat = false;
         const auto r = ps_->readLatest(out, timeoutMs, error);
-        if (r == remoteplay::Stream::Result::Frame) {
+        if (r == NetStream::Result::Frame) {
             w_ = out.w; h_ = out.h;
-            if (out.fmt == RawFrame::NV12) probe_.feed(out.data.data(), out.w, out.h, out.stride, 1, out.captured);   // luma plane
+            if (out.fmt == RawFrame::RGBA) probe_.feed(out.data.data() + 1, out.w, out.h, out.stride, 4, out.captured);   // green
+            else if (out.fmt == RawFrame::NV12) probe_.feed(out.data.data(), out.w, out.h, out.stride, 1, out.captured);   // luma plane
             else probe_.feed(out.data.data() + 1, out.w, out.h, out.stride, 2, out.captured);   // P010: high byte of luma
         }
-        return r == remoteplay::Stream::Result::Frame ? Result::Frame : r == remoteplay::Stream::Result::Timeout ? Result::Timeout : Result::Error;
+        return r == NetStream::Result::Frame ? Result::Frame : r == NetStream::Result::Timeout ? Result::Timeout : Result::Error;
+    }
+    if (retro_) {
+        const auto r = retro_->readLatest(out, timeoutMs, error);
+        if (r == retro::Stream::Result::Frame) {
+            w_ = out.w; h_ = out.h;
+            probe_.feed(out.data.data() + 1, out.w, out.h, out.stride, 4, out.captured);
+        }
+        return r == retro::Stream::Result::Frame ? Result::Frame : r == retro::Stream::Result::Timeout ? Result::Timeout : Result::Error;
     }
     if (demo_) {
         const auto r = demo_->readLatest(out, timeoutMs, error);
@@ -564,25 +857,59 @@ CaptureSource::Result CaptureSource::readLatest(RawFrame& out, int timeoutMs, st
                 // no copy here: the renderer copies straight from the driver's buffer into the GPU upload buffer
                 // (only with enough buffers: the renderer may hold two, the card must keep at least three)
                 static const bool forceCopy = std::getenv("VEYAMUX_CAPTURE_COPY") != nullptr;   // the old way, to compare
-                if (bufs_.size() < 5 || !map_ || forceCopy) {
+                // The renderer may hold up to five (two waiting for their paced time, the mailbox, the picture on
+                // screen, the frame being read); the card must always keep at least three to capture into.
+                int held = 0;
+                if (map_) { std::lock_guard l(map_->m); held = map_->held; }
+                if (!map_ || forceCopy || held + 1 > int(bufs_.size()) - 3) {
                     out.data.assign(src, src + need);
                 } else {
                     out.ext = src;
                     out.extSize = need;
-                    auto map = map_;
-                    v4l2_buffer keep = b;
-                    out.hold = std::shared_ptr<void>(nullptr, [map, keep](void*) mutable {
-                        std::lock_guard l(map->m);
-                        if (map->live) xioctl(map->fd, VIDIOC_QBUF, &keep);
-                    });
+                    // One owner of the buffer: it goes back to the card exactly once, when the last frame holding it
+                    // lets go (not here, while the renderer still copies from it).
+                    struct Lease {
+                        std::shared_ptr<Mapping> map;
+                        v4l2_buffer buf;
+                        Lease(std::shared_ptr<Mapping> m, const v4l2_buffer& b) : map(std::move(m)), buf(b) {
+                            std::lock_guard l(map->m);
+                            ++map->held;
+                        }
+                        Lease(const Lease&) = delete;
+                        Lease& operator=(const Lease&) = delete;
+                        ~Lease() {
+                            std::lock_guard l(map->m);
+                            --map->held;
+                            if (map->live) xioctl(map->fd, VIDIOC_QBUF, &buf);
+                        }
+                    };
+                    out.hold = std::make_shared<Lease>(map_, b);
                 }
                 out.w = w_; out.h = h_; out.stride = rawStride_;
+                out.fullRange = fullRange_;
                 // luma bytes for repeat detection: NV12 every byte, YUYV every 2nd, UYVY every 2nd from 1, P010 the high bytes
                 const int step = fourcc_ == V4L2_PIX_FMT_NV12 ? 1 : 2, off = (fourcc_ == V4L2_PIX_FMT_UYVY || p010) ? 1 : 0;
                 static const bool sparse = std::getenv("VEYAMUX_DEDUP_SPARSE") != nullptr;
                 if (sparse) out.repeat = !delivered_.changed(src + off, w_, h_, rawStride_, step, true);
                 else { out.repeat = !newSinceDelivered_; newSinceDelivered_ = false; }   // see probeRaw
                 res = Result::Frame;
+            }
+        } else if (isMjpeg(fourcc_) && !mjpegRgba_) {
+            // MJPEG as NV12 (decoded on the graphics card when it can): 12 MB instead of 33 MB to upload at 4K, and
+            // the colour conversion runs on the GPU
+            std::string ce;
+            int w = 0, h = 0, stride = 0;
+            bool full = true, unsupported = false;
+            if (conv_.decodeNv12(src, len, out.data, w, h, stride, full, &unsupported, ce)) {
+                out.fmt = RawFrame::NV12;
+                out.w = w; out.h = h; out.stride = stride;
+                out.fullRange = full;
+                const bool isNew = rawCompare_.changed(out.data.data(), w, h, stride, 1);
+                probe_.feed(out.data.data(), w, h, stride, 1, out.captured, isNew ? 1 : 0);
+                out.repeat = !isNew;
+                res = Result::Frame;
+            } else if (unsupported) {
+                mjpegRgba_ = true;   // a JPEG layout NV12 cannot carry: RGBA from now on
             }
         } else {
             std::string ce;
@@ -595,7 +922,7 @@ CaptureSource::Result CaptureSource::readLatest(RawFrame& out, int timeoutMs, st
             }
         }
     }
-    if (!out.hold) xioctl(fd_, VIDIOC_QBUF, &b);   // a held buffer is queued again when its frame is dropped
+    if (!out.hold) xioctl(fd_, VIDIOC_QBUF, &b);   // a leased buffer is queued again when its last frame lets go
     return res;
 }
 

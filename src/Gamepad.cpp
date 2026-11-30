@@ -104,6 +104,9 @@ void GamepadInput::addPad(const QString& path, bool test) {
             if (ioctl(fd, EVIOCGABS(axes[i]), &info) == 0 && info.maximum > info.minimum) {
                 p->absMin[i] = info.minimum;
                 p->absMax[i] = info.maximum;
+                // a trigger rests at its minimum; a generic pad's right stick on ABS_Z / ABS_RZ rests in the middle
+                if (i >= 4 && info.minimum >= 0 && info.value <= info.minimum + (info.maximum - info.minimum) / 8)
+                    p->analogTrig[i - 4] = true;
             }
         }
     } else {
@@ -122,6 +125,7 @@ void GamepadInput::addPad(const QString& path, bool test) {
 void GamepadInput::removePad(const QString& path) {
     Pad* p = pads_.take(path);
     if (!p) return;
+    if (p->player >= 0) emit playerState(p->player, 0, 0, 0, 0, 0, 0, 0);   // unplugged: that player lets go
     if (p->ffFd >= 0) ::close(p->ffFd);
     ::close(p->fd);
     delete p;
@@ -145,8 +149,13 @@ void GamepadInput::readPad(Pad& p) {
             }
             if (e.type == EV_KEY) {
                 if (e.value == 2) continue;   // kernel auto-repeat: VeyAmux repeats itself
+                // a DualSense / DualShock 4 also reports L2 / R2 as a button at the lightest touch: with the axis there,
+                // the button would turn every half press into a full one (throttle and brake in racing games)
+                if ((e.code == BTN_TL2 && p.analogTrig[0]) || (e.code == BTN_TR2 && p.analogTrig[1])) continue;
                 psKey(e.code, e.value != 0);   // (the Steam Input copy sends the same state: harmless here)
-                if (duplicate(p, e.code, e.value != 0)) continue;
+                const bool dup = duplicate(p, e.code, e.value != 0);
+                padKey(p, e.code, e.value != 0, dup);
+                if (dup) continue;
                 onKey(e.code, e.value != 0);
             } else if (e.type == EV_ABS) {
                 if (e.code == ABS_HAT0X || e.code == ABS_HAT0Y) {
@@ -157,7 +166,15 @@ void GamepadInput::readPad(Pad& p) {
                         psButtons_ = (psButtons_ & ~(neg | pos)) | (e.value < 0 ? neg : 0) | (e.value > 0 ? pos : 0);
                         if (psButtons_ != before) emitPad();
                     }
-                    if (duplicate(p, e.code, e.value < 0 ? -1 : e.value > 0 ? 1 : 0)) continue;
+                    const bool dup = duplicate(p, e.code, e.value < 0 ? -1 : e.value > 0 ? 1 : 0);
+                    {   // this controller's D-pad
+                        using namespace remoteplay_bits;
+                        const quint32 neg = e.code == ABS_HAT0X ? kLeft : kUp, pos = e.code == ABS_HAT0X ? kRight : kDown;
+                        p.ps = (p.ps & ~(neg | pos)) | (e.value < 0 ? neg : 0) | (e.value > 0 ? pos : 0);
+                        if (p.player < 0 && e.value != 0 && !dup) padKey(p, -1, true, false);
+                        emitPlayer(p);
+                    }
+                    if (dup) continue;
                     const bool x = e.code == ABS_HAT0X;
                     const bool neg = e.value < 0, pos = e.value > 0;
                     const int a = x ? 2 : 0;   // up/down = 0/1, left/right = 2/3
@@ -172,12 +189,16 @@ void GamepadInput::readPad(Pad& p) {
                         const double range = p.absMax[i] - p.absMin[i];
                         axis_[i] = range > 0 ? std::clamp((e.value - p.absMin[i]) / range, 0.0, 1.0) : 0;
                     }
+                    p.ax[i] = axis_[i];
+                    emitPlayer(p);
                     emitAnalog();
                 } else if (e.code == ABS_X || e.code == ABS_Y) {
                     const int ax = e.code == ABS_Y;
                     const double mid = (p.absMin[ax] + p.absMax[ax]) / 2.0, half = (p.absMax[ax] - p.absMin[ax]) / 2.0;
                     const double v = half > 0 ? (e.value - mid) / half : 0;
                     axis_[ax] = std::clamp(v, -1.0, 1.0);
+                    p.ax[ax] = axis_[ax];
+                    emitPlayer(p);
                     emitAnalog();
                     const int a = ax ? 0 : 2;
                     const bool neg = v < -0.6, pos = v > 0.6;
@@ -194,7 +215,40 @@ bool GamepadInput::duplicate(const Pad& p, int key, int value) {
     Seen& s = seen_[key * 4 + value + 1];
     const bool dup = s.ms >= 0 && s.path != p.path && now - s.ms < 60;
     if (!dup) { s.path = p.path; s.ms = now; }
+    if (value != 0) {
+        // a copy mirrors every press; two players can press together now and then, but not three times in a row
+        // with nothing else between (a press of either that the other did not mirror starts the count again)
+        Pad& me = const_cast<Pad&>(p);
+        if (!dup) {
+            if (!me.lastMirrored)
+                for (auto it = pairStreak_.begin(); it != pairStreak_.end();)
+                    it = it.key().contains(me.path) ? pairStreak_.erase(it) : std::next(it);
+            me.lastMirrored = false;
+        } else if (Pad* first = pads_.value(s.path)) {
+            first->lastMirrored = me.lastMirrored = true;
+            const QString pair = first->path < me.path ? first->path + "|" + me.path : me.path + "|" + first->path;
+            if (++pairStreak_[pair] >= 3) markTwins(first->path, me.path);
+        }
+    }
     return dup;
+}
+
+// two controllers sent the same press at once: one is a copy of the other (Steam Input's virtual controller, or a
+// handheld's driver next to the raw device). The copy is never a player of its own; which one is the copy does not
+// depend on whose event came first this time - the one that is already a player stays it. Before this, the copy
+// could take player 2 when its event happened to arrive first, and then both sent the same presses.
+void GamepadInput::markTwins(const QString& firstPath, const QString& laterPath) {
+    Pad* a = pads_.value(firstPath);
+    Pad* b = pads_.value(laterPath);
+    if (!a || !b || a->twin || b->twin) return;
+    Pad* copy = (b->player < 0 || (a->player >= 0 && a->player < b->player)) ? b : a;
+    copy->twin = true;
+    qInfo("Controller: %s is a copy of %s (not a player of its own)", qPrintable(copy->name),
+          qPrintable((copy == a ? b : a)->name));
+    if (copy->player >= 0) {
+        emit playerState(copy->player, 0, 0, 0, 0, 0, 0, 0);
+        copy->player = -1;
+    }
 }
 
 bool GamepadInput::comboHeld() const { return select_ || start_ || guide_; }
@@ -211,7 +265,7 @@ void GamepadInput::onKey(int code, bool down) {
     case BTN_DPAD_DOWN: setDir("down", down); return;
     case BTN_DPAD_LEFT: setDir("left", down); return;
     case BTN_DPAD_RIGHT: setDir("right", down); return;
-    case BTN_SOUTH: if (down && wantGrab_) emit button("a"); return;
+    case BTN_SOUTH: if (down) { if (wantGrab_) emit button("a"); else emit freeButton("a"); } return;   // (free: skip intro, next episode)
     case BTN_EAST: if (down && wantGrab_) emit button("b"); return;
     case BTN_TL: trigBtn_[2] = down; if (down && wantGrab_) emit button("lb"); emitAnalog(); return;
     case BTN_TR: trigBtn_[3] = down; if (down && wantGrab_) emit button("rb"); emitAnalog(); return;
@@ -225,6 +279,55 @@ void GamepadInput::onKey(int code, bool down) {
     if (!comboHeld()) {
         comboFired_ = false;
         applyGrab();   // a grab or release that waited for the combination to be let go
+    }
+}
+
+// one controller's own state (players). code -1: only claim a player place (a D-pad press)
+void GamepadInput::padKey(Pad& p, int code, bool down, bool dup) {
+    using namespace remoteplay_bits;
+    quint32 bit = 0;
+    switch (code) {
+    case BTN_SOUTH: bit = kCross; break;
+    case BTN_EAST: bit = kCircle; break;
+    case BTN_WEST: bit = kSquare; break;
+    case BTN_NORTH: bit = kTriangle; break;
+    case BTN_TL: bit = kL1; break;
+    case BTN_TR: bit = kR1; break;
+    case BTN_THUMBL: bit = kL3; break;
+    case BTN_THUMBR: bit = kR3; break;
+    case BTN_SELECT: bit = kShare; break;
+    case BTN_START: bit = kOptions; break;
+    case BTN_DPAD_UP: bit = kUp; break;
+    case BTN_DPAD_DOWN: bit = kDown; break;
+    case BTN_DPAD_LEFT: bit = kLeft; break;
+    case BTN_DPAD_RIGHT: bit = kRight; break;
+    case BTN_TL2: p.trig[0] = down; break;
+    case BTN_TR2: p.trig[1] = down; break;
+    case -1: break;
+    default: return;
+    }
+    if (bit) p.ps = down ? (p.ps | bit) : (p.ps & ~bit);
+    // the first press of a controller that has no place yet gives it the next free one (Steam Input's copy is a
+    // duplicate and never gets one)
+    if (p.player < 0 && down && !dup && !p.twin && !p.touchpad) {
+        bool used[4]{};
+        for (const Pad* q : pads_) if (q->player >= 0 && q->player < 4) used[q->player] = true;
+        for (int i = 0; i < 4; ++i) if (!used[i]) { p.player = i; break; }
+        if (p.player >= 0) qInfo("Controller: %s is player %d", qPrintable(p.name), p.player + 1);
+    }
+    emitPlayer(p);
+}
+
+void GamepadInput::emitPlayer(const Pad& p) {
+    if (wantGrab_ || p.player < 0) return;
+    const double l2 = std::max(p.ax[4], p.trig[0] ? 1.0 : 0.0), r2 = std::max(p.ax[5], p.trig[1] ? 1.0 : 0.0);
+    emit playerState(p.player, p.ps, p.ax[0], p.ax[1], p.ax[2], p.ax[3], l2, r2);
+}
+
+void GamepadInput::resetPlayers() {
+    for (Pad* p : pads_) {
+        if (p->player >= 0) emit playerState(p->player, 0, 0, 0, 0, 0, 0, 0);
+        p->player = -1;
     }
 }
 
@@ -316,7 +419,11 @@ void GamepadInput::setGrabbed(bool g) {
     if (!g) { heldDir_.clear(); repeat_.stop(); }
     if (g) emit analog(0, 0, 0, 0, 0, 0, false);   // the demo stops swimming while the menu is open
     if (g) emit padState(0, 0, 0, 0, 0, 0, 0);       // and Remote Play gets an idle controller
-    else emitPad();
+    if (g) {
+        for (const Pad* p : pads_) if (p->player >= 0) emit playerState(p->player, 0, 0, 0, 0, 0, 0, 0);
+    } else {
+        emitPad();   // the menu closed: what is held right now reaches the game at once
+    }
     applyGrab();
     emit grabbedChanged();
 }

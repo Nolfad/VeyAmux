@@ -19,6 +19,11 @@ Rectangle {
     function switchTab(step) { tab = (tab + step + tabs.length) % tabs.length; flickArea.contentY = 0 }
 
     property int tab: 0
+    property bool mapOpen: false             // the game's controller layout rows are shown
+    function physName(p) {
+        const n = {0: "A / ✕", 1: "B / ○", 2: "X / □", 3: "Y / △", 8: "LB / L1", 9: "RB / R1", 16: "LT / L2", 17: "RT / R2", 12: "Menu / Options", 13: "View / Share"}
+        return n[p] !== undefined ? n[p] : tr("gameControlsNone")
+    }
     // --tab=N opens the menu on tab N (screenshots, tests)
     Component.onCompleted: { for (const a of Qt.application.arguments) if (a.startsWith("--tab=")) tab = parseInt(a.substring(6)) }
     readonly property var tabs: [
@@ -28,7 +33,7 @@ Rectangle {
         { key: "tabSound", icon: "icons/volume.svg" },
         { key: "tabRecord", icon: "icons/record.svg" },
         { key: "tabSystem", icon: "icons/system.svg" }
-    ]
+    ].concat(player.debugBuild ? [{ key: "tabDebug", icon: "icons/bug.svg" }] : [])
     readonly property var scales: [1.0, 4 / 3, 1.5, 2.0, 3.0]
 
     readonly property real designW: 600
@@ -104,6 +109,13 @@ Rectangle {
             Text { font.family: Theme.headFont; font.capitalization: Theme.headCaps ? Font.AllUppercase : Font.MixedCase; text: "VeyAmux"; color: Theme.heading
                 font.pixelSize: 22 * Theme.headScale; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
             Text { font.family: Theme.font; text: player.appVersion; color: Theme.dim; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
+            Rectangle {   // VeyAmux Debug: always visible, so a screenshot shows which build it is
+                visible: player.debugBuild
+                anchors.verticalCenter: parent.verticalCenter
+                width: dbgPill.implicitWidth + 16; height: 22; radius: 11 * Theme.round; color: Theme.warn
+                Text { id: dbgPill; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 12; font.weight: Font.Bold; color: "#1a1020"; text: "DEBUG" }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: menu.tab = 6 }
+            }
             Rectangle {   // a new version: one click to the System tab
                 visible: player.updateState === "available" || player.updateState === "ready"
                 anchors.verticalCenter: parent.verticalCenter
@@ -116,10 +128,108 @@ Rectangle {
         IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; size: 40; source: "icons/close.svg"; onClicked: menu.closeRequested() }
     }
 
+    // ---------------------------------------------------------------- a game or a video from the Media / Games page:
+    // its own controls (also reachable with a controller, which has no bottom bar)
+    Flow {
+        id: nowBar
+        x: 20; anchors.top: header.bottom; anchors.topMargin: visible ? 8 : 0
+        width: parent.width - 40; spacing: 8
+        visible: player.hasMedia || player.retroActive || media.playingFromLibrary || player.subtitleTracks.length > 0 || player.audioTracks.length > 1
+        height: visible ? implicitHeight : 0
+        Btn { visible: player.retroActive; text: tr("gameSave"); onClicked: player.retroSaveState() }
+        Btn { visible: player.retroActive; text: tr("gameLoad"); onClicked: player.retroLoadState() }
+        Btn { visible: player.retroActive; text: tr("gameReset"); onClicked: player.retroReset() }
+        // run-ahead (the game's own input delay taken away) and rewind, kept for this system
+        Item { visible: player.retroActive; width: parent.width; height: 1 }
+        Text { visible: player.retroActive; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("runAhead"); color: Theme.label; font.pixelSize: 14 }
+        Repeater {
+            model: player.retroActive ? [0, 1, 2] : []
+            delegate: Btn { required property int modelData; text: modelData === 0 ? tr("subsOff") : modelData === 1 ? tr("frame1") : modelData + " " + tr("frames")
+                opacity: player.retroRunAhead === modelData ? 1 : 0.6; onClicked: player.retroRunAhead = modelData }
+        }
+        Btn { visible: player.retroActive; text: tr("rewind") + (player.retroRewind ? " ✓" : ""); opacity: player.retroRewind ? 1 : 0.6
+            onClicked: player.retroRewind = !player.retroRewind }
+        Text { visible: player.retroActive; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
+            text: tr("runAheadHint") + " " + (player.retroRewindOnL2 ? tr("rewindHintL2") : tr("rewindHintKey")) }
+        // the emulator for this system (from the next start), when it has more than one
+        Item { visible: player.retroActive && player.retroCores.length > 1; width: parent.width; height: 1 }
+        Text { visible: player.retroActive && player.retroCores.length > 1; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("gameEmulator"); color: Theme.label; font.pixelSize: 14 }
+        Repeater {
+            model: player.retroActive && player.retroCores.length > 1 ? player.retroCores : []
+            delegate: Btn { required property string modelData; text: modelData.replace(/_/g, " ")
+                opacity: player.retroCore === modelData ? 1 : 0.6; onClicked: player.retroCore = modelData }
+        }
+        Text { visible: player.retroActive && player.retroCores.length > 1 && player.retroCore !== player.retroCoreRunning
+            width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
+            text: tr("gameEmulatorNext") }
+        // the controller layout for this system: a press moves the console button to the next controller button
+        Item { visible: player.retroActive; width: parent.width; height: 1 }
+        Btn { visible: player.retroActive; text: tr("gameControls") + (menu.mapOpen ? " ▴" : " ▾"); onClicked: menu.mapOpen = !menu.mapOpen }
+        Repeater {
+            model: player.retroActive && menu.mapOpen ? player.retroMap : []
+            delegate: Btn { required property var modelData; required property int index
+                text: modelData.button + "  ←  " + menu.physName(modelData.phys); onClicked: player.cycleRetroMap(index) }
+        }
+        Btn { visible: player.retroActive && menu.mapOpen; text: tr("gameControlsReset"); onClicked: player.resetRetroMap() }
+        Text { visible: player.retroActive && menu.mapOpen; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
+            text: tr("gameControlsHint") }
+        Item { visible: player.retroActive; width: parent.width; height: 1 }
+        Btn { visible: player.retroActive && player.retroDiscs > 1; primary: true
+            text: tr("gameDisc").replace("%1", player.retroDisc % player.retroDiscs + 1).replace("%2", player.retroDiscs)
+            onClicked: player.retroNextDisc() }
+        // sound tracks (language and format), when there is more than one
+        Text { visible: player.audioTracks.length > 1; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("soundTrack"); color: Theme.label; font.pixelSize: 14 }
+        Repeater {
+            model: player.audioTracks.length > 1 ? player.audioTracks : []
+            delegate: Btn { required property var modelData; text: modelData.name; opacity: player.audioTrack === modelData.id ? 1 : 0.6
+                onClicked: player.audioTrack = modelData.id }
+        }
+        Item { visible: player.audioTracks.length > 1 && player.subtitleTracks.length > 0; width: parent.width; height: 1 }
+        // subtitles: off and each track
+        Text { visible: player.subtitleTracks.length > 0; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("subtitles"); color: Theme.label; font.pixelSize: 14 }
+        Btn { visible: player.subtitleTracks.length > 0; text: tr("subsOff"); primary: false; opacity: player.subtitleTrack < 0 ? 1 : 0.6
+            onClicked: player.subtitleTrack = -1 }
+        Repeater {
+            model: player.subtitleTracks
+            delegate: Btn { required property var modelData; text: modelData.name; opacity: player.subtitleTrack === modelData.id ? 1 : 0.6
+                onClicked: player.subtitleTrack = modelData.id }
+        }
+        // the size of text subtitles
+        Item { visible: player.subtitleTracks.length > 0; width: parent.width; height: 1 }
+        Text { visible: player.subtitleTracks.length > 0; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("subtitleSize"); color: Theme.label; font.pixelSize: 14 }
+        Repeater {
+            model: player.subtitleTracks.length > 0 ? tr("subtitleSizes") : []
+            delegate: Btn { required property string modelData; required property int index; text: modelData
+                opacity: player.subtitleSize === index ? 1 : 0.6; onClicked: player.subtitleSize = index }
+        }
+        // Jellyfin / Plex: the file as it is, or converted by the server to less data (a slow network, away from home)
+        Item { visible: media.streaming; width: parent.width; height: 1 }
+        Text { visible: media.streaming; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
+            text: tr("streamQuality"); color: Theme.label; font.pixelSize: 14 }
+        Repeater {
+            model: media.streaming ? [0, 20, 8, 4] : []
+            delegate: Btn { required property int modelData; text: modelData === 0 ? tr("qualityOriginal") : modelData + " Mbit/s"
+                opacity: media.quality === modelData ? 1 : 0.6; onClicked: media.quality = modelData }
+        }
+        Text { visible: media.streaming; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
+            text: tr("streamQualityHint") }
+        // closing what plays (with the controller too): a game, a film from the library, or a capture card, the
+        // demo (Abyssal Garden) or a file - back to the start screen
+        Item { visible: player.hasMedia || player.retroActive || media.playingFromLibrary; width: parent.width; height: 1 }
+        Btn { visible: player.hasMedia || player.retroActive || media.playingFromLibrary; primary: true
+            text: tr(player.retroActive ? "gameQuit" : media.playingFromLibrary ? "mediaStop" : "closeSource")
+            onClicked: { menu.closeRequested(); if (media.playingFromLibrary) media.stopPlayback(); else player.closeMedia() } }
+    }
+
     // ---------------------------------------------------------------- tabs
     Row {
         id: tabBar
-        x: 16; anchors.top: header.bottom; anchors.topMargin: 10
+        x: 16; anchors.top: nowBar.bottom; anchors.topMargin: 10
         width: parent.width - 32; spacing: 4
         Repeater {
             model: menu.tabs
@@ -127,7 +237,7 @@ Rectangle {
                 required property var modelData
                 required property int index
                 readonly property bool sel: menu.tab === index
-                width: (tabBar.width - 5 * tabBar.spacing) / 6; height: 62; radius: 12 * Theme.round
+                width: (tabBar.width - (menu.tabs.length - 1) * tabBar.spacing) / menu.tabs.length; height: 62; radius: 12 * Theme.round
                 color: sel ? Theme.accentSoft : (tMa.containsMouse ? Theme.surfaceHover : "transparent")
                 border.color: sel ? Theme.accentLine : "transparent"; border.width: 1
                 Column {
@@ -168,6 +278,14 @@ Rectangle {
                     visible: menu.tab === 0
                     width: parent.width; spacing: 16
                     SwitchRow { text: tr("enhance"); checked: player.enhance; onToggled: (v) => player.enhance = v }
+                    // anti-flicker first: with frame generation on it matters most for a clean picture (flickering
+                    // detail is what frame generation makes worse)
+                    Column {
+                        width: parent.width; spacing: 10; opacity: player.enhance ? 1 : 0.45
+                        SwitchRow { text: tr("deflicker"); checked: player.deflicker; active: player.enhance; onToggled: (v) => player.deflicker = v }
+                        Hint { text: tr("deflickerHint") }
+                    }
+                    Sep {}
                     Column {
                         width: parent.width; spacing: 10; opacity: player.enhance ? 1 : 0.45
                         Label_ { text: tr("upscale") }
@@ -180,20 +298,28 @@ Rectangle {
                         Label_ { text: tr("method") }
                         Segmented {
                             width: parent.width; enabled: player.enhance
-                            readonly property var values: [0, 2, 1, 3, 4]
-                            model: ["SGSR", "FSR 1", "FSR 3.1", "NIS", "DLSS SR"]
+                            readonly property var values: [3, 0, 2, 1, 5, 4]   // NIS | SGSR | FSR 1 | FSR 3.1 | FSR 4 | DLSS SR (the numbers are the saved settings)
+                            model: ["NIS", "SGSR", "FSR 1", "FSR 3.1", "FSR 4", "DLSS SR"]
                             current: Math.max(0, values.indexOf(player.upscaler))
                             onPicked: (i) => player.upscaler = values[i]
                         }
                         Hint {
-                            color: player.upscalerError !== "" ? Theme.warn : Theme.muted
-                            text: player.upscalerError !== "" ? (player.upscaler === 4 ? tr("dlssFallback") : tr("fsrFallback")) + player.upscalerError
+                            // FSR 4 not installed (or not possible here) explains itself instead of a fallback warning
+                            readonly property bool fsr4Waiting: player.upscaler === 5 && player.fsr4State !== 3
+                            color: player.upscalerError !== "" && !fsr4Waiting ? Theme.warn : Theme.muted
+                            text: player.upscalerError !== "" && !fsr4Waiting
+                                  ? (player.upscaler === 4 ? tr("dlssFallback") : tr("fsrFallback").replace("FSR 3.1", player.upscaler === 5 ? "FSR 4" : "FSR 3.1")) + player.upscalerError
                                   : (player.upscaler === 4 ? tr("dlssHint")
                                      : player.upscaler === 1 ? (player.scale <= 1.001 ? tr("fsrNativeAaHint") : tr("fsr31Hint"))
                                      : player.upscaler === 2 ? tr("fsr1Hint") + (player.scale <= 1.001 ? " " + tr("fsrNeedsScale") : "")
                                      : player.upscaler === 3 ? tr("nisHint") + (player.scale <= 1.001 ? " " + tr("fsrNeedsScale") : "")
+                                     : player.upscaler === 5 ? (player.fsr4State === 3 ? tr("fsr4Hint") + (player.fsr4Path !== "" ? " (" + player.fsr4Path + ")" : "") : player.fsr4State === 0 ? tr("fsr4NoGpu")
+                                                                : player.fsr4State === 2 ? player.fsr4Text : player.fsr4State === 4 ? tr("fsr4NotYet")
+                                                                : tr("fsr4Download") + (player.fsr4Text !== "" ? "\n" + player.fsr4Text : ""))
                                                              : tr("sgsrHint"))
                         }
+                        // FSR 4 is an add-on (AMD's MIT code, built separately): fetched on request
+                        Btn { visible: player.upscaler === 5 && player.fsr4State === 1; text: tr("fsr4Get"); primary: true; onClicked: player.installFsr4() }
                     }
                     Sep {}
                     Column {
@@ -213,8 +339,6 @@ Rectangle {
                         Segmented { width: parent.width; model: tr("aaq"); enabled: player.enhance && player.fxaa
                             current: player.fxaaQuality; onPicked: (i) => player.fxaaQuality = i }
                         Hint { text: player.smaa ? tr("smaaHint") : tr("fxaaHint") }
-                        SwitchRow { text: tr("deflicker"); checked: player.deflicker; active: player.enhance; onToggled: (v) => player.deflicker = v }
-                        Hint { text: tr("deflickerHint") }
                     }
                     Sep {}
                     Column {
@@ -307,6 +431,17 @@ Rectangle {
                 Column {
                     visible: menu.tab === 2
                     width: parent.width; spacing: 16
+                    // AMD Anti-Lag / NVIDIA Reflex: a new capture picture waits less on its way to the screen
+                    Column {
+                        width: parent.width; spacing: 10
+                        Title { text: tr("lowLatency") }
+                        SwitchRow {
+                            text: player.lowLatencyMethod !== "" ? player.lowLatencyMethod : tr("lowLatencyNone")
+                            active: player.lowLatencyMethod !== ""
+                            checked: player.lowLatency; onToggled: (v) => player.lowLatency = v
+                        }
+                        Hint { text: player.lowLatencyMethod !== "" ? tr("lowLatencyHint") : tr("lowLatencyNoneHint") }
+                    }
                     Column {
                         width: parent.width; spacing: 10
                         Title { text: "HDR" }
@@ -417,6 +552,8 @@ Rectangle {
                     Param { label: tr("audioDelay"); from: -300; to: 300; decimals: 0; neutral: 0; value: player.audioDelay; onMoved: (v) => player.audioDelay = Math.round(v / 10) * 10 }
                     Hint { text: tr("audioDelayHint") }
                     SwitchRow { text: tr("normalize"); checked: player.normalize; onToggled: (v) => player.normalize = v }
+                    SwitchRow { text: tr("surround"); checked: player.surround; onToggled: (v) => player.surround = v }
+                    Hint { text: tr("surroundHint") }
                 }
 
                 // ======================================== Record & stream
@@ -523,6 +660,16 @@ Rectangle {
                                 text: gamepad.controllers.length > 0 ? "● " + tr("padOn").replace("%1", gamepad.controllers.join(", ")) : tr("padNone") }
                         }
                         Hint { text: tr("padHint") }
+                        // the page VeyAmux opens on (from Steam's Game Mode: straight to the games or films)
+                        Title { text: tr("startPageTitle") }
+                        Segmented { width: parent.width; model: tr("startPages"); current: ["", "games", "media"].indexOf(player.startPage)
+                            onPicked: (i) => player.startPage = ["", "games", "media"][i] }
+                        // a click or tap on the picture, and the touchscreen
+                        Title { text: tr("clickTitle") }
+                        Segmented { width: parent.width; model: tr("clickModes"); current: player.clickAction; onPicked: (i) => player.clickAction = i }
+                        Hint { text: tr("clickHint") }
+                        SwitchRow { text: tr("touchOn"); checked: player.touchEnabled; onToggled: (v) => player.touchEnabled = v }
+                        Hint { text: tr("touchHint") }
                     }
                     Sep {}
                     // ---- look and language
@@ -563,6 +710,99 @@ Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+
+                // ======================================== Debug (VeyAmux Debug only)
+                Column {
+                    id: dbgPage
+                    visible: player.debugBuild && menu.tab === 6
+                    width: parent.width; spacing: 16
+                    property var switches: player.debugBuild ? player.debugSwitches() : []
+                    Column {
+                        width: parent.width; spacing: 8
+                        Title { text: tr("dbgTitle") }
+                        Hint { text: player.buildInfo + "\n" + tr("dbgHint") }
+                    }
+                    Sep {}
+                    // ---- the full report
+                    Column {
+                        width: parent.width; spacing: 10
+                        Title { text: tr("dbgReport") }
+                        Hint { text: tr("dbgReportHint") }
+                        Rectangle {
+                            width: parent.width; height: 96; radius: 8 * Theme.round; color: Theme.surface
+                            border.color: noteIn.activeFocus ? Theme.accent : Theme.surfaceHover
+                            Flickable {
+                                id: noteFlick
+                                anchors { fill: parent; margins: 10 }
+                                contentHeight: noteIn.implicitHeight; clip: true
+                                TextEdit {
+                                    id: noteIn; width: noteFlick.width; wrapMode: TextEdit.Wrap; selectByMouse: true
+                                    color: Theme.text; font.family: Theme.font; font.pixelSize: 15
+                                    Text { font.family: Theme.font; visible: !parent.text && !parent.activeFocus; text: tr("dbgNote"); color: Theme.dim; font.pixelSize: 15; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                            }
+                        }
+                        Flow {
+                            width: parent.width; spacing: 6
+                            Btn { text: tr("dbgSave"); primary: true; onClicked: player.saveReport(noteIn.text) }
+                            Btn { text: tr("dbgGitHub"); onClicked: player.reportOnGitHub(noteIn.text) }
+                            Btn { text: tr("dbgFolder"); onClicked: player.openReportFolder() }
+                            Btn { visible: player.lastReport !== ""; text: tr("dbgCopyPath"); onClicked: player.copyReportPath() }
+                        }
+                        Hint { visible: player.lastReport !== ""; text: tr("dbgSaved").replace("%1", player.lastReport) }
+                    }
+                    Sep {}
+                    // ---- the benchmark
+                    Column {
+                        width: parent.width; spacing: 10
+                        Title { text: tr("dbgBench") }
+                        Hint { text: tr("dbgBenchHint") }
+                        Flow {
+                            width: parent.width; spacing: 6
+                            // the menu closes: it would be measured too (and the demo waits while it is open)
+                            Btn { visible: !player.benchRunning; text: tr("dbgBenchStart"); primary: player.hasMedia
+                                onClicked: { player.startBenchmark(); if (player.benchRunning) menu.closeRequested() } }
+                            Btn { visible: player.benchRunning; text: tr("dbgBenchStop"); danger: true; onClicked: player.stopBenchmark() }
+                            Btn { visible: !player.hasMedia && player.demoAvailable; text: tr("dbgBenchDemo"); onClicked: player.openDemo(60, 1080) }
+                        }
+                        Rectangle {
+                            visible: player.benchRunning
+                            width: parent.width; height: 8; radius: 4; color: Theme.surface
+                            Rectangle { width: parent.width * player.benchProgress; height: parent.height; radius: 4; gradient: Theme.sunset }
+                        }
+                        Hint { visible: player.benchText !== ""; text: player.benchText; color: Theme.label }
+                    }
+                    Sep {}
+                    // ---- hardware counters (VK_KHR_performance_query)
+                    Column {
+                        width: parent.width; spacing: 10
+                        Title { text: tr("dbgCounters") }
+                        SwitchRow { text: tr("dbgCountersOn"); active: player.gpuCountersAvailable; checked: player.gpuCounters
+                            onToggled: (v) => { player.gpuCounters = v; cntText.text = player.gpuCounterText() } }
+                        Hint { text: player.gpuCountersAvailable ? tr("dbgCountersHint") : tr("dbgCountersNone") }
+                        Text { id: cntText; visible: player.gpuCounters && text !== ""; width: parent.width; wrapMode: Text.Wrap
+                            font.family: "monospace"; font.pixelSize: 12; color: Theme.label }
+                        Btn { visible: player.gpuCounters; text: tr("dbgCountersRead"); onClicked: cntText.text = player.gpuCounterText() }
+                    }
+                    Sep {}
+                    // ---- switches (environment variables at the next start)
+                    Column {
+                        width: parent.width; spacing: 10
+                        Title { text: tr("dbgSwitches") }
+                        Hint { text: tr("dbgSwitchesHint") }
+                        Repeater {
+                            model: dbgPage.switches
+                            delegate: Column {
+                                required property var modelData
+                                width: dbgPage.width; spacing: 2
+                                SwitchRow { text: modelData.title; checked: modelData.on
+                                    onToggled: (v) => { player.setDebugSwitch(modelData.env, v); dbgPage.switches = player.debugSwitches() } }
+                                Hint { text: modelData.detail; font.pixelSize: 12 }
+                            }
+                        }
+                        Btn { visible: player.debugRestartNeeded; text: tr("dbgRestart"); primary: true; onClicked: player.restartApp() }
                     }
                 }
             }

@@ -17,8 +17,8 @@ runs:
           qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-svg-dev qt6-wayland qt6-shader-baker \
           qml6-module-qtquick qml6-module-qtquick-window qml6-module-qtquick-layouts qml6-module-qtqml-workerscript \
           libvulkan-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-          libpulse-dev libva-dev libpipewire-0.3-dev \
-          libssl-dev libcurl4-openssl-dev libjson-c-dev libminiupnpc-dev libevent-dev libopus-dev
+          libpulse-dev libva-dev libpipewire-0.3-dev mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 xvfb xauth \
+          libssl-dev libcurl4-openssl-dev libjson-c-dev libminiupnpc-dev libevent-dev libopus-dev zlib1g-dev libarchive-dev python3-cryptography
 
     - name: Build AppImage
       env:
@@ -35,6 +35,14 @@ runs:
         fi
         value=$(readelf --string-dump=.upd_info "$image" | awk '/\[/{ print $NF }')
         [[ "$value" == "$VEYAMUX_UPDATE_INFO" ]]
+
+    - name: Test the merged build (software Vulkan and upstream integration tests)
+      shell: bash
+      run: |
+        ./build/veyamux-live-test build/shaders
+        ./tests/run_retro_test.sh build
+        ./tests/run_moonlight_test.sh build
+        ./tests/run_xcloud_test.sh build
 
     - uses: actions/upload-artifact@v4
       with:

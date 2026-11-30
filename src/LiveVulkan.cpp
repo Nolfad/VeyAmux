@@ -1,4 +1,7 @@
 #include "LiveVulkan.h"
+#include <pthread.h>
+#include <QCoreApplication>
+#include <QEvent>
 #include <cstring>
 #include <QImage>
 #include <QMetaObject>
@@ -25,7 +28,7 @@ LiveVulkan::~LiveVulkan() {
 
 bool LiveVulkan::init(std::string& error) {
     if (!chain_->init(error)) return false;
-    streamThread_ = std::thread([this] { streamLoop(); });
+    streamThread_ = std::thread([this] { pthread_setname_np(pthread_self(), "vx-obs"); streamLoop(); });
     return true;
 }
 
@@ -144,21 +147,52 @@ void LiveVulkan::setActive(bool on) {
         lastArrival_ = {};
         frameMs_ = 1000.0 / 60.0;
         resetNvidiaStats();
+        mailbox_.hold.reset(); mailbox_.ext = nullptr;   // a waiting capture buffer goes back to the card
+        // (current_ belongs to the render thread, which gives its buffer back as soon as the picture is uploaded)
     }
     QMetaObject::invokeMethod(win_, "update", Qt::QueuedConnection);
+}
+
+void LiveVulkan::dropPending() {
+    std::lock_guard l(m_);
+    mailbox_.hold.reset(); mailbox_.ext = nullptr; mailbox_.extSize = 0;
+    hasNew_ = false;
 }
 
 void LiveVulkan::submit(RawFrame& frame) {
     {
         std::lock_guard l(m_);
+        // Switched off (a new source is being opened): keep nothing. A capture buffer held here would keep the old
+        // device file open (its mapping holds it), and the card then refuses the new mode as busy.
+        if (!active_.load()) return;
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::chrono::duration<double, std::milli>(now - lastArrival_).count();
         lastArrival_ = now;
         if (dt > 4.0 && dt < 100.0) frameMs_ = 0.85 * frameMs_ + 0.15 * dt;
-        std::swap(mailbox_, frame);         // the newest frame always wins; an unrendered older one goes back for reuse
+        // the newest frame always wins; an unrendered older one goes back for reuse. A timeline jump (seek) it carried
+        // is not lost with it: the newer frame comes after the jump too.
+        const bool carry = hasNew_ && mailbox_.reset;
+        frame.arrived = now;
+        std::swap(mailbox_, frame);
+        if (carry) mailbox_.reset = true;
+        frame.reset = false;
         hasNew_ = true;
     }
-    QMetaObject::invokeMethod(win_, "update", Qt::QueuedConnection);
+    requestFrame();
+}
+
+// A new picture: draw it now. QQuickWindow::update() goes through QWindow::requestUpdate(), which on Wayland waits for
+// the compositor's next frame callback - the picture then waits for the compositor's clock, a varying part of a
+// refresh (jitter), on top of the GUI thread's queue. An UpdateRequest event, posted ahead of other events, makes the
+// render loop draw at once. VEYAMUX_QT_UPDATE=1: the old way, to compare.
+veyamux::GpuTimer::Sums LiveVulkan::gpuSums() const { return chain_ ? chain_->gpuSums() : veyamux::GpuTimer::Sums{}; }
+void LiveVulkan::resetGpuSums() { if (chain_) chain_->resetGpuSums(); }
+
+void LiveVulkan::requestFrame() {
+    if (!win_) return;
+    static const bool qtWay = qEnvironmentVariable("VEYAMUX_QT_UPDATE") == "1";
+    if (qtWay) { QMetaObject::invokeMethod(win_, "update", Qt::QueuedConnection); return; }
+    QCoreApplication::postEvent(win_, new QEvent(QEvent::UpdateRequest), Qt::HighEventPriority);
 }
 
 void LiveVulkan::scheduleRealUpdate(bool nvidia) {
@@ -200,7 +234,7 @@ bool LiveVulkan::showPendingReal() {
 
 void LiveVulkan::onBeforeRendering() {
     if (!active_.load()) return;
-    bool fresh = false;
+    bool fresh = false, isNew = false;
     EnhanceSettings s;
     Clock::time_point arrival{};
     uint64_t nvidiaEpoch = 0;
@@ -222,7 +256,9 @@ void LiveVulkan::onBeforeRendering() {
             return;
         }
         if (hasNew_) {
+            isNew = true;
             std::swap(current_, mailbox_);
+            mailbox_.hold.reset(); mailbox_.ext = nullptr;   // the picture before is not drawn again: its buffer goes back
             hasNew_ = false;
             haveCurrent_ = true;
             redraw_ = false;
@@ -244,6 +280,27 @@ void LiveVulkan::onBeforeRendering() {
 
     const auto t0 = std::chrono::steady_clock::now();
     if (resetFg_.exchange(false) || current_.reset) chain_->resetFgHistory();
+    // Where a picture's time goes (ms): capture -> pacer due -> handed to the renderer -> drawing starts, and the gap to
+    // the previous drawing. Kept for the diagnostic report; VEYAMUX_DEBUG_PACE=1 also logs every picture.
+    if (isNew && current_.captured.time_since_epoch().count()) {   // (a redraw is not a new picture)
+        static const bool paceLog = qEnvironmentVariableIsSet("VEYAMUX_DEBUG_PACE");
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const bool paced = current_.due.time_since_epoch().count() != 0;
+        PaceSample p;
+        p.due = paced ? ms(current_.captured, current_.due) : 0.0;
+        p.handed = paced ? ms(current_.due, current_.arrived) : ms(current_.captured, current_.arrived);
+        p.draw = ms(current_.arrived, t0);
+        p.total = ms(current_.captured, t0);
+        p.gap = prevDrawStart_.time_since_epoch().count() ? ms(prevDrawStart_, t0) : 0.0;
+        prevDrawStart_ = t0;
+        if (paceLog)
+            qInfo("pace: due %+6.1f  handed %+6.1f  draw %+6.1f  total %6.1f  gap %6.1f", p.due, p.handed, p.draw, p.total, p.gap);
+        std::lock_guard l(paceM_);
+        pace_.push_back(p);
+        while (pace_.size() > 900) pace_.pop_front();
+    }
+    if (isNew && current_.captured.time_since_epoch().count())
+        drawnCaptured_ = std::chrono::duration_cast<std::chrono::nanoseconds>(current_.captured.time_since_epoch()).count();
     if (current_.reset) { chain_->resetHistory(); current_.reset = false; }   // a video file was seeked
     LiveInput in;
     switch (current_.fmt) {
@@ -255,7 +312,9 @@ void LiveVulkan::onBeforeRendering() {
     }
     in.data = current_.bytes();
     in.size = current_.size();
+    in.reuse = !current_.ext && current_.data.empty();   // a redraw after the capture buffer went back
     in.w = current_.w; in.h = current_.h; in.stride = current_.stride;
+    in.fullRange = current_.fullRange;
     in.time = current_.captured.time_since_epoch().count() ? current_.captured : std::chrono::steady_clock::now();
 
     win_->beginExternalCommands();
@@ -273,6 +332,10 @@ void LiveVulkan::onBeforeRendering() {
     s.fitW = fitW_.load(); s.fitH = fitH_.load();   // the window's pixel size for the picture (VideoItem)
     bool ok = cb && *cb && chain_->recordLive(*cb, win_->graphicsStateInfo().currentFrameSlot, in, s, err, float(frameMs));
     win_->endExternalCommands();
+    // The picture is in the GPU's upload buffer now: a capture buffer goes back to the card at once. Held longer, its
+    // mapping would keep the device file open, and the card could not be reopened (signal change) or switched.
+    if (current_.ext) { current_.hold.reset(); current_.ext = nullptr; current_.extSize = 0; }
+    if (!ok && in.reuse && err.empty()) return;   // a redraw that has to wait for the next picture
     if (!ok) {
         std::lock_guard l(m_);
         error_ = err.empty() ? "Live path unavailable" : err;
@@ -323,7 +386,7 @@ void LiveVulkan::onBeforeRendering() {
                                      chain_->liveOutput().width, chain_->liveOutput().height,
                                      chain_->upError().empty() ? "" : ", upscaling error: ", chain_->upError().c_str());
     }
-    publish(realHandle, int(real.width), int(real.height), recreated);
+    publish(realHandle, int(real.width), int(real.height), recreated, isNew);
     if (s.nvidiaFg()) noteNvidiaPublication(nvidiaEpoch, chain_->fgShowRealPending(), lastMs_.load());
     if (chain_->fgShowRealPending()) {
         // show the real frame half a capture interval after the generated one
@@ -394,8 +457,8 @@ std::vector<double> LiveVulkan::shownTimes() const {
     return {shownTimes_.begin(), shownTimes_.end()};
 }
 
-void LiveVulkan::publish(uint64_t handle, int w, int h, bool recreated) {
-    noteShown();
+void LiveVulkan::publish(uint64_t handle, int w, int h, bool recreated, bool newPicture) {
+    if (newPicture) noteShown();   // a redraw (settings, pause) is not a new picture: the frame times stay true
     imgW_ = w;
     imgH_ = h;
     image_ = handle;
@@ -406,3 +469,22 @@ void LiveVulkan::publish(uint64_t handle, int w, int h, bool recreated) {
     }
 }
 
+
+bool LiveVulkan::countersAvailable() const { return chain_->countersAvailable(); }
+bool LiveVulkan::setCountersEnabled(bool on) { return chain_->setCountersEnabled(on); }
+std::vector<veyamux::GpuCounters::Value> LiveVulkan::counterValues() const { return chain_->counterValues(); }
+void LiveVulkan::setFsr4Dir(const QString& dir) { chain_->setFsr4Dir(dir.toStdString()); }
+bool LiveVulkan::fsr4Fp8Supported(QString* why) const {
+    std::string w;
+    const bool ok = chain_->fsr4Fp8Supported(&w);
+    if (why) *why = QString::fromStdString(w);
+    return ok;
+}
+QString LiveVulkan::fsr4Path() const { return QString::fromStdString(chain_->fsr4Path()); }
+QString LiveVulkan::fsr4Fp8Why() const { return QString::fromStdString(chain_->fsr4Fp8Why()); }
+bool LiveVulkan::fsr4Supported(QString* why) const {
+    std::string w;
+    const bool ok = chain_->fsr4Supported(&w);
+    if (why) *why = QString::fromStdString(w);
+    return ok;
+}

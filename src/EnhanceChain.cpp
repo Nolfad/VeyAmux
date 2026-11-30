@@ -41,8 +41,10 @@ EnhanceChain::~EnhanceChain() {
     liveMode_ = false;
     if (ctx_.device()) vkDeviceWaitIdle(ctx_.device());
     timer_.destroy();
+    counters_.destroy();
     releaseStream();
     fsrUp_.reset();
+    fsr4Up_.reset();
     fg_.reset();
     nvidiaVfg_.reset();
     ctx_.destroy(nisScale_);
@@ -81,6 +83,7 @@ bool EnhanceChain::init(std::string& error) {
     for (const char* n : {"RgbToLinear", "AaLuma", "AaFxaa3", "AaFxaa4", "AaFxaa5", "LxSgsr", "LxEnhance", "ScaleBlit", "LxYuv", "LxDownscale", "LxNlm", "LxTemporalNr", "LxP010", "LxFsr1", "LxHdrRgb", "LxNv12", "LxPqOut", "LxNis", "LxCrtGeom", "LxPixelGrid", "LxDeflicker", "LxFit", "LxHudUpdate", "LxHudCompose", "AaSmaaEdges", "AaSmaaWeightsMEDIUM", "AaSmaaWeightsHIGH", "AaSmaaWeightsULTRA", "AaSmaaBlend", "ColorDetailReduce", "ColorDetailBlur", "ColorDetailApply", "LxCompare"})
         if (!loadKernel(n, error)) return false;
     timer_.init(ctx_.physical(), ctx_.device(), ctx_.queueFamily());   // optional: no timestamps = no GPU time shown
+    if (ctx_.caps().perfQuery) counters_.init(ctx_.instance(), ctx_.physical(), ctx_.device(), ctx_.queueFamily());
     return true;
 }
 
@@ -103,6 +106,8 @@ void EnhanceChain::outputSize(int w, int h, const EnhanceSettings& s, int& ow, i
 }
 
 void EnhanceChain::releaseResources() {
+    mvPrev_ = false;
+    uploadValid_ = false;
     for (ImageRes* i : {&src_, &lin_, &linB_, &luma_, &up_, &fin_, &rawPacked_, &rawY_, &rawUV_, &rawY16_, &rawUV16_, &src16_, &nrOut_, &nrHist_[0], &nrHist_[1], &dfOut_, &dfPrev_[0], &dfPrev_[1], &dfAl_[0], &dfAl_[1], &dfPrev2_[0], &dfPrev2_[1], &pre8_, &cmp_, &smaaEdges_, &smaaWeights_, &detLow_[0], &detLow_[1], &detOut_}) ctx_.destroy(*i);
     nrHistory_ = false;
     dfHistory_ = false;
@@ -118,6 +123,25 @@ void EnhanceChain::releaseResources() {
 bool EnhanceChain::ensureResources(int w, int h, int ow, int oh, std::string& error, int dw, int dh) {
     if (dw <= 0 || dh <= 0) { dw = ow; dh = oh; }
     if (w == w_ && h == h_ && ow == ow_ && oh == oh_ && dw == dw_ && dh == dh_ && src_.image) return true;
+    if (liveMode_ && w == w_ && h == h_ && ow == ow_ && oh == oh_ && src_.image) {
+        // Only the window changed size: new display images, nothing else. The working images and the temporal
+        // history (denoiser, anti-flicker, upscaler) stay, and nothing waits for the GPU: the old images are freed a
+        // few frames later, when no frame in flight can use them any more.
+        retire(out8_);
+        retire(pre8_);
+        out8_ = ctx_.createImage(dw, dh, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (dw != ow || dh != oh) pre8_ = ctx_.createImage(ow, oh, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!out8_.image || ((dw != ow || dh != oh) && !pre8_.image)) {
+            error = "Out of GPU memory while resizing the picture";
+            vkDeviceWaitIdle(ctx_.device());
+            releaseResources();
+            return false;
+        }
+        dw_ = dw; dh_ = dh;
+        ++liveGen_;
+        return true;
+    }
     vkDeviceWaitIdle(ctx_.device());
     releaseResources();
     const VkImageUsageFlags upl = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -231,15 +255,23 @@ void EnhanceChain::run(const char* k, std::initializer_list<const ImageRes*> in,
     ctx_.computeBarrier();
 }
 
-// [FXAA] -> [upscale: SGSR / FSR 1 / NIS / FSR 3.1] -> [sharpen/grade] -> sRGB encode into out8_.
+// [FXAA] -> [upscale: SGSR / NIS / FSR 3.1 / FSR 4] -> [sharpen/grade] -> sRGB encode into out8_.
 void EnhanceChain::recordPost(const ImageRes* start, const EnhanceSettings& s) {
     const int w = w_, h = h_, ow = ow_, oh = oh_;
     const bool fitting = pre8_.image && (dw_ != ow || dh_ != oh);
     const ImageRes* cur = start;
     const bool temporalNr = s.enabled && (s.denoise == Denoise::Temporal || s.denoise == Denoise::Both);
     const bool deflicker = s.enabled && s.deflicker;
-    // one motion estimate per frame for anti-flicker and the temporal denoiser (both look at the source)
-    const ImageRes* mv = (temporalNr || deflicker) ? recordMotion(start) : nullptr;
+    // One motion estimate per frame for anti-flicker, the temporal denoiser and FSR 3.1 upscaling: all three need the
+    // motion between this source frame and the last, and estimating it costs about 3 ms at 4K on an RX 9070 XT
+    // (benchmark). Before, FSR 3.1 estimated it again on its own input.
+    const bool fsr3 = s.enabled && s.upscaler == Upscaler::AmdFsr3 && !s.retroTv && !s.pixelActive() &&
+                      (ow != w || oh != h || s.fsrNativeAa());
+    static const bool ownFsrMotion = std::getenv("VEYAMUX_FSR_OWN_MOTION") != nullptr;   // the old way, to compare
+    const bool fsr4 = s.enabled && s.upscaler == Upscaler::AmdFsr4 && !s.retroTv && !s.pixelActive() && (ow != w || oh != h || s.fsrNativeAa());
+    const bool needMv = temporalNr || deflicker || (fsr3 && !ownFsrMotion) || fsr4;
+    const ImageRes* mv = needMv ? recordMotion(start) : nullptr;
+    if (!needMv) mvPrev_ = false;
     if (deflicker) cur = recordDeflicker(cur, mv);
     else dfHistory_ = false;
     if (s.enabled && s.denoise != Denoise::Off) { cur = recordDenoise(cur, s, mv); timer_.mark(ctx_.active(), GpuTimer::Denoise); }
@@ -305,15 +337,28 @@ void EnhanceChain::recordPost(const ImageRes* start, const EnhanceSettings& s) {
                 if (!dlssUp_) dlssUp_ = std::make_unique<DlssUpscaler>(ctx_, dir_);
                 done = dlssUp_->record(ctx_.active(), *cur, up_, !upHistory_, frameMs_, e);
             } else {
-                done = fsrUp_->record(ctx_.active(), *cur, up_, !upHistory_, frameMs_, e);
+                done = fsrUp_->record(ctx_.active(), *cur, up_, !upHistory_, frameMs_, e, ownFsrMotion ? nullptr : mv);
             }
             upHistory_ = done;
             if (!done) { upError_ = e; upFailedKey_ = key; }
             else upError_.clear();
-        } else if (!dlss && s.upscaler != Upscaler::AmdFsr3) {
+        } else if (s.upscaler == Upscaler::AmdFsr4 && key != upFailedKey_ && mv) {
+            // AMD FSR 4 (ML), fed with the shared motion estimate
+            std::string e;
+            if (!fsr4Up_) fsr4Up_ = std::make_unique<Fsr4Upscaler>(ctx_);
+            { std::lock_guard l(fsr4M_); fsr4Up_->setDir(fsr4Dir_); }
+            fsr4Up_->setFp8Allowed(!s.fsr4Int8);
+            done = fsr4Up_->record(ctx_.active(), *cur, *mv, up_, !upHistory_, e);
+            { std::lock_guard l(fsr4M_); fsr4Path_ = done ? fsr4Up_->pathName() : ""; fsr4Fp8Why_ = fsr4Up_->fp8Why(); }
+            upHistory_ = done;
+            if (!done) { upError_ = e; upFailedKey_ = key; }
+            else upError_.clear();
+        } else if (!dlss && s.upscaler != Upscaler::AmdFsr3 && s.upscaler != Upscaler::AmdFsr4) {
             upHistory_ = false;
             upError_.clear();
             upFailedKey_ = 0;
+            std::lock_guard l(fsr4M_);
+            fsr4Path_.clear();
         }
         // FSR 3.1 native AA that could not start: the picture stays as it is
         const bool skip = !done && ow == w && oh == h;
@@ -425,7 +470,10 @@ const ImageRes* EnhanceChain::recordMotion(const ImageRes* in) {
     std::string e;
     static const bool zeroMv = std::getenv("VEYAMUX_NR_ZEROMV") != nullptr;   // test hook: no motion
     // a reset when neither temporal pass has history (a new sequence)
-    return nrMotion_->record(ctx_.active(), *in, (!nrHistory_ && !dfHistory_) || zeroMv, e);
+    // a reset when the estimator did not see the previous frame (a new sequence, or no motion was needed last frame)
+    const bool reset = !mvPrev_ || zeroMv;
+    mvPrev_ = true;
+    return nrMotion_->record(ctx_.active(), *in, reset, e);
 }
 
 // Anti-flicker (LxDeflicker): keeps the previous source frame and the one before it (aligned to the previous frame).
@@ -502,13 +550,21 @@ void EnhanceChain::collectRetired() {
     }
 }
 
-bool EnhanceChain::ensureLive(int w, int h, int ow, int oh, std::string& error, int dw, int dh) {
-    const VkDeviceSize need = VkDeviceSize(w) * h * 4;
+bool EnhanceChain::ensureLive(int w, int h, int ow, int oh, std::string& error, int dw, int dh, size_t inputBytes) {
+    // room for a whole frame as the source lays it out (a padded stride can be larger than w * h * 4)
+    const VkDeviceSize need = std::max<VkDeviceSize>(VkDeviceSize(w) * h * 4, VkDeviceSize(inputBytes));
     if (dw <= 0 || dh <= 0) { dw = ow; dh = oh; }
     if (liveW_ == w && liveH_ == h && w_ == w && h_ == h && ow_ == ow && oh_ == oh && dw_ == dw && dh_ == dh && out8_.image && liveStagingSize_ >= need)
         return true;
     liveMode_ = true;
     if (!ensureResources(w, h, ow, oh, error, dw, dh)) return false;     // also recreates out8_ (old one retired)
+    // only the window size changed (ensureResources kept everything else): the upload images and buffers stay
+    if (liveW_ == w && liveH_ == h && rawY_.image && liveStagingSize_ >= need) return true;
+    // (a larger upload buffer alone: ensureResources did not wait, so wait here; this is rare)
+    vkDeviceWaitIdle(ctx_.device());
+    uploadValid_ = false;
+    for (ImageRes* i : {&rawPacked_, &rawY_, &rawUV_}) ctx_.destroy(*i);
+    for (auto& b : liveStaging_) ctx_.destroy(b);
     rawPacked_ = ctx_.createImage(uint32_t(w / 2), uint32_t(h), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     rawY_ = ctx_.createImage(uint32_t(w), uint32_t(h), VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     rawUV_ = ctx_.createImage(uint32_t(w / 2), uint32_t(h / 2), VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -534,7 +590,24 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
     if (!noFit && s.fitW >= 16 && s.fitH >= 16 && !s.pixelActive() && (std::abs(s.fitW - ow) > 1 || std::abs(s.fitH - oh) > 1)) {
         dw = s.fitW & ~1; dh = s.fitH & ~1;
     }
-    if (!ensureLive(in.w, in.h, ow, oh, error, dw, dh)) return false;
+    // The copies below read these bytes from the upload buffer: a frame that is shorter is not drawn.
+    {
+        const size_t W = size_t(in.w), H = size_t(in.h), st = size_t(std::max(in.stride, 0));
+        size_t rowMin = W * 4, need = st * H;
+        if (in.fmt == LiveInput::YUYV || in.fmt == LiveInput::UYVY) rowMin = W * 2;
+        if (in.fmt == LiveInput::NV12) { rowMin = W; need = st * H * 3 / 2; }
+        if (in.fmt == LiveInput::P010) { rowMin = W * 2; need = st * H * 3 / 2; }
+        const bool yuv = in.fmt != LiveInput::RGBA;   // chroma is subsampled: even sizes
+        if (in.reuse) {
+            // a redraw: only possible while the last upload is still in the raw images
+            if (!uploadValid_ || in.w != upW_ || in.h != upH_ || int(in.fmt) != upFmt_) { error.clear(); return false; }
+        } else if (in.w < 2 || in.h < 2 || (yuv && ((in.w & 1) || (in.h & 1))) || st < rowMin || !in.data || in.size < need) {
+            error = "Incomplete frame from the source";
+            return false;
+        }
+    }
+    if (!ensureLive(in.w, in.h, ow, oh, error, dw, dh, in.reuse ? 0 : in.size)) return false;
+    if (in.reuse && !uploadValid_) { error.clear(); return false; }   // the images were just made again
     hudLock_ = s.hudLock;
     collectRetired();
     if (in.fmt == LiveInput::P010 && !rawY16_.image) {   // HDR capture: 16-bit planes, created on first use
@@ -544,8 +617,11 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
         if (!rawY16_.image || !rawUV16_.image) { error = "Out of GPU memory for HDR capture"; return false; }
     }
     const int sl = ((slot % VkContext::kSlots) + VkContext::kSlots) % VkContext::kSlots;
-    const size_t bytes = std::min<size_t>(in.size, size_t(liveStagingSize_));
-    std::memcpy(liveStaging_[sl].mapped, in.data, bytes);
+    if (!in.reuse) {
+        // after this copy the source's buffer is not needed any more (the renderer gives a capture buffer back now)
+        const size_t bytes = std::min<size_t>(in.size, size_t(liveStagingSize_));
+        std::memcpy(liveStaging_[sl].mapped, in.data, bytes);
+    }
 
     if (fgMode_ != s.frameGen) {
         fgMode_ = s.frameGen;
@@ -567,6 +643,7 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
         cb = ctx_.active();
     } else ctx_.beginExternal(cb, sl);
     timer_.begin(cb, sl);
+    counters_.begin(cb, sl);
     // Previous frames may still be reading our images (Qt's fragment pass) or the staging buffer: wait for them.
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -597,7 +674,7 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
         vkCmdCopyBufferToImage(cb, st.buffer, img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     };
     const uint32_t W = uint32_t(in.w), H = uint32_t(in.h);
-    switch (in.fmt) {
+    if (!in.reuse) switch (in.fmt) {
     case LiveInput::RGBA: copyTo(src_, 0, uint32_t(in.stride / 4), W, H); break;
     case LiveInput::YUYV:
     case LiveInput::UYVY: copyTo(rawPacked_, 0, uint32_t(in.stride / 4), W / 2, H); break;
@@ -610,6 +687,7 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
         copyTo(rawUV16_, VkDeviceSize(in.stride) * H, uint32_t(in.stride / 4), W / 2, H / 2);
         break;
     }
+    uploadValid_ = true; upW_ = in.w; upH_ = in.h; upFmt_ = int(in.fmt);
     ctx_.computeBarrier();
     if (in.fmt == LiveInput::P010) {
         // HDR: PQ/BT.2020 -> tone-mapped linear SDR straight into the working image (keeps all 10 bits)
@@ -634,14 +712,18 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
     timer_.mark(cb, GpuTimer::Input);
     recordPost(&lin_, s);
     // OBS stream copy of the displayed image
-    if (streamMaxH_.load() >= 0) { recordStream(cb, out8_, 0); timer_.mark(cb, GpuTimer::Output); }
+    // recording and streaming take the picture before it is fitted to the window, so resizing the window (or moving it
+    // to a screen with another scale) does not change their resolution
+    const ImageRes& canvas = (pre8_.image && (dw_ != ow_ || dh_ != oh_)) ? pre8_ : out8_;
+    if (streamMaxH_.load() >= 0) { recordStream(cb, canvas, 0); timer_.mark(cb, GpuTimer::Output); }
     if (recMaxH_.load() >= 0) {
         const int cm = cmpMode_.load();
         const ImageRes* c = cm > 0 ? recordCompare(cm) : nullptr;
         if (c) recordRec(cb, *c, in.time, cm == 3);   // vertical clips keep their 1080x1920
-        else recordRec(cb, out8_, in.time);
+        else recordRec(cb, canvas, in.time);
     }
     if (shotWanted_.exchange(false)) recordShot(cb, out8_);
+    counters_.end(cb, sl);   // the enhancement work (frame generation, after this, is not in the counters)
 
     if (nvidia) {
         nvidiaVfg_->capture(cb, out8_);
@@ -781,7 +863,7 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
         reset = !generated;
     } else {
         if (!fg_) fg_ = std::make_unique<FsrFrameGen>(ctx_, dir_);
-        ok = fg_->record(cb, out8_, fgOut_, reset, frameMs_, err);
+        ok = fg_->record(cb, out8_, fgOut_, reset, frameMs_, err, outPq_, frameNits_);
     }
     if (!ok) {
         if (std::getenv("VEYAMUX_DEBUG_FG") && err != fgError_) std::fprintf(stderr, "FG: %s\n", err.c_str());
@@ -823,6 +905,7 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
     } else {
         hudReset_ = true;
     }
+    timer_.mark(cb, GpuTimer::FrameGen);   // FSR frame generation (+ HUD lock)
     copyToDisplay(cb, reset ? out8_ : *shown);
     fgRealPending_ = !reset;
     return true;

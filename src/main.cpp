@@ -1,8 +1,17 @@
 #include "LiveVulkan.h"
 #include "DlssUpscaler.h"
+#include "LowLatency.h"
+#include "ScreenTiming.h"
 #include "LosslessScaling.h"
 #include "PlayerBridge.h"
+#include "Diagnostics.h"
 #include "Gamepad.h"
+#include "GameLibrary.h"
+#include "SteamShortcut.h"
+#include <QQuickImageProvider>
+#include <QMouseEvent>
+#include <QPointingDevice>
+#include "MediaLibrary.h"
 #include "VideoItem.h"
 #include "VkContext.h"
 #include <algorithm>
@@ -25,9 +34,13 @@
 #include <QStandardPaths>
 #include <QFile>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QSettings>
 #include <QVulkanInstance>
 #include <QScreen>
 #include <memory>
+#include <filesystem>
+#include "RetroRemote.h"
 #include <QObject>
 #include <thread>
 #include <chrono>
@@ -43,6 +56,25 @@ static QString findShaderDir() {
 }
 
 // Danish when the language OR the region is Danish (e.g. LANG=en_DK or a Danish LC_TIME also count); English otherwise.
+
+// The low-latency layer next to VeyAmux (AppImage: share/veyamux/vklayer; build tree: vklayer)
+static QString findLayerDir() {
+    const QString app = QCoreApplication::applicationDirPath();
+    for (const QString& c : {app + "/../share/veyamux/vklayer", app + "/vklayer"})
+        if (QFileInfo::exists(c + "/VkLayer_veyamux_low_latency.json")) return QDir::cleanPath(c);
+    return {};
+}
+
+// Any NVIDIA GPU (PCI vendor 0x10de) in the PC, from sysfs: decided before the Vulkan instance exists
+static bool hasNvidiaGpu() {
+    const QDir d("/sys/class/drm");
+    for (const QString& e : d.entryList({"card*"}, QDir::Dirs | QDir::System)) {
+        if (e.contains('-')) continue;   // card0-DP-1 and the like are connectors
+        QFile f(d.filePath(e + "/device/vendor"));
+        if (f.open(QIODevice::ReadOnly) && f.readAll().trimmed() == "0x10de") return true;
+    }
+    return false;
+}
 
 static QString relaunchTarget() {
     // Inside an AppImage the binary lives in a temporary mount that vanishes on exit; relaunch the AppImage itself.
@@ -60,6 +92,7 @@ static bool probeVulkan(const QString& platform) {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     if (!platform.isEmpty()) env.insert("QT_QPA_PLATFORM", platform);
     env.insert("DISABLE_LSFGVK", "1");      // test the UI backend itself, not an optional frame-generation layer
+    env.insert("QT_MESSAGE_PATTERN", "UI probe: %{message}");   // (its lines in the log, apart from this process's)
     probe.setProcessEnvironment(env);
     probe.start(QCoreApplication::applicationFilePath(), {"--probe-ui"});
     const bool ok = probe.waitForFinished(20000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
@@ -104,6 +137,8 @@ int main(int argc, char** argv) {
         }
         return probe.exitCode();
     }
+    // a game's emulator, started by VeyAmux in a process of its own (RetroRemote.h): no window, no Qt
+    if (argc >= 2 && std::strcmp(argv[1], "--retro-host") == 0) return veyamux::retro::hostMain();
     if (!qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) qputenv("QSG_RENDER_LOOP", "threaded");
     // Grey (not sub-pixel/LCD) text antialiasing: sub-pixel text gets coloured fringes when the window is scaled by the
     // compositor, drawn through a layer (HDR output) or captured.
@@ -117,16 +152,59 @@ int main(int argc, char** argv) {
         qputenv("LIBVA_DRIVERS_PATH", "/usr/lib64/dri:/usr/lib/x86_64-linux-gnu/dri:/usr/lib/dri:/usr/lib/va");
 
     QCoreApplication::setOrganizationName("VeyAmux");
-    QCoreApplication::setApplicationName("VeyAmuxNvidiaTest");
-    QCoreApplication::setApplicationVersion(QStringLiteral(VEYAMUX_RELEASE_VERSION));
+    // VeyAmux Debug runs next to VeyAmux with its own settings (~/.config/VeyAmux/VeyAmux-Debug.conf) and data folder
+    QCoreApplication::setApplicationName(veyamux::diag::kDebugBuild ? "VeyAmuxNvidiaTest-Debug" : "VeyAmuxNvidiaTest");
+    QCoreApplication::setApplicationVersion(veyamux::diag::buildVersion("2.2.2"));
+    {
+        // the UI probe and the card watcher are helper processes: no log file of their own
+        bool helper = false;
+        for (int i = 1; i < argc; ++i)
+            if (std::strcmp(argv[i], "--probe-ui") == 0 || std::strcmp(argv[i], "--watch") == 0) helper = true;
+        veyamux::diag::install(!helper);
+    }
+    // VeyAmux Debug: the switches of the Debug tab are environment variables, set here for this run
+    if (veyamux::diag::kDebugBuild) {
+        QSettings q;
+        q.beginGroup("debug/env");
+        for (const QString& k : q.childKeys())
+            if (k.startsWith("VEYAMUX_") && !qEnvironmentVariableIsSet(k.toLatin1().constData())) {
+                qputenv(k.toLatin1().constData(), q.value(k).toString().toLatin1());
+                qInfo("Debug switch: %s=%s", qPrintable(k), qPrintable(q.value(k).toString()));
+            }
+    }
+    // games run in a child process, so an emulator that crashes does not take VeyAmux with it
+    // (VEYAMUX_RETRO_INPROC=1: in this process, as before 2.1.2)
+    if (!qEnvironmentVariableIsSet("VEYAMUX_RETRO_INPROC")) {
+        std::error_code ec;
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec) {
+            veyamux::retro::useHostProcess(exe.string());
+            veyamux::retro::setHostLog([](const std::string& line) { qInfo("%s", line.c_str()); });
+        }
+    }
+    // The program was called Veyra before: carry the old settings over once (the old folder is left untouched).
+    {
+        const QString base = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+        const QString now = base + "/VeyAmux/" + QCoreApplication::applicationName() + ".conf", before = base + "/Veyra/Veyra.conf";
+        if (!QFileInfo::exists(now) && QFileInfo::exists(before) && QDir().mkpath(base + "/VeyAmux")) QFile::copy(before, now);
+        // VeyAmux Debug starts from a copy of VeyAmux's settings; after that the two are separate
+        if (veyamux::diag::kDebugBuild && !QFileInfo::exists(now) && QFileInfo::exists(base + "/VeyAmux/VeyAmuxNvidiaTest.conf"))
+            QFile::copy(base + "/VeyAmux/VeyAmuxNvidiaTest.conf", now);
+        // The settings hold the stream key and the PlayStation registration keys: only this user may read them.
+        // (Qt keeps a file's permissions when it rewrites it.)
+        QDir().mkpath(base + "/VeyAmux");
+        QFile::setPermissions(base + "/VeyAmux", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        if (!QFileInfo::exists(now)) { QFile f(now); f.open(QIODevice::WriteOnly); }
+        QFile::setPermissions(now, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    }
     // `--watch`: no window, only the capture-card watcher (started from ~/.config/autostart)
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--watch") == 0) {
             QCoreApplication wapp(argc, argv);
             return veyamux::watch::run(relaunchTarget());
         }
-    // The UI itself is cheap; what matters is latency. VSync is off by default (like Windows' tearing mode);
-    // VEYAMUX_VSYNC=1 turns it back on. VRR mode (frame generation off) presents with vsync, so a VRR display shows
+    // The UI itself is cheap; what matters is latency. VSync is off by default (like Windows' tearing mode), except
+    // with Lossless Scaling (below); VEYAMUX_VSYNC=1 turns it on, =0 keeps it off. VRR mode (frame generation off) presents with vsync, so a VRR display shows
     // each evenly paced picture whole, at the moment it is presented, without tearing.
     bool vrrAtStart = false;
     {
@@ -136,8 +214,8 @@ int main(int argc, char** argv) {
         else qputenv("QSG_NO_VSYNC", "1");
     }
     QApplication app(argc, argv);
-    QGuiApplication::setApplicationDisplayName("VeyAmux NVIDIA Test");
-    QGuiApplication::setDesktopFileName(QStringLiteral("veyamux"));
+    QGuiApplication::setApplicationDisplayName(veyamux::diag::kDebugBuild ? "VeyAmux NVIDIA Debug" : "VeyAmux NVIDIA Test");
+    QGuiApplication::setDesktopFileName(veyamux::diag::kDebugBuild ? QStringLiteral("veyamux-debug") : QStringLiteral("veyamux"));
 
     QString openFile, grabPath, capturePath;
     bool startPanel = false, startDialog = false;
@@ -212,6 +290,7 @@ int main(int argc, char** argv) {
 
     // ---- graphics backend ----
     std::unique_ptr<QVulkanInstance> vkInst;
+    QString lowLatencyLayer;   // the low-latency layer's library when it is enabled (NVIDIA Reflex)
     std::unique_ptr<veyamux::VkContext> vkCtx;
     const UiChoice choice = chooseUi(args, probing);
     if (choice == UiChoice::RelaunchXcb) {
@@ -251,6 +330,13 @@ int main(int argc, char** argv) {
             }
         }
         lsfg::configureEnvironment(lsfgEnabled);
+        // Lossless Scaling: VSync on (the window is not shown yet, so Qt's swapchain picks this up). lsfg-vk's extra
+        // frames come out evenly only when every present waits for the refresh; without it they arrive unevenly.
+        // VEYAMUX_VSYNC=0 keeps it off anyway.
+        if (lsfgEnabled && qEnvironmentVariable("VEYAMUX_VSYNC") != "0") {
+            qunsetenv("QSG_NO_VSYNC");
+            qInfo("VSync on for Lossless Scaling");
+        }
     }
     const bool hdrOutSetting = !probing && QSettings().value("enh/hdrOut", false).toBool() && qEnvironmentVariable("VEYAMUX_HDR_OUT") != "0";
     bool hdrOutRequested = hdrOutSetting;
@@ -260,7 +346,32 @@ int main(int argc, char** argv) {
     if (qEnvironmentVariable("VEYAMUX_HDR_MODE") == "hdr10") hdrMode = 0;
     if (vulkanUi) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        // NVIDIA Reflex: VeyAmux's own small layer adds the swapchain latency mode and present IDs (Qt creates the
+        // swapchain). Only on a PC with an NVIDIA GPU, not with Lossless Scaling (lsfg-vk presents its own frames).
+        // VEYAMUX_LOW_LATENCY_LAYER=0 leaves it out, =1 loads it on any GPU (a test of the pass-through).
+        const QString llEnv = qEnvironmentVariable("VEYAMUX_LOW_LATENCY_LAYER");
+        // VeyAmux Debug's capture-to-screen timing (VEYAMUX_SCREEN_TIMING=1) needs the layer's present IDs on any GPU
+        const bool screenTiming = veyamux::diag::kDebugBuild && qEnvironmentVariable("VEYAMUX_SCREEN_TIMING") == "1";
+        if ((!lsfgEnabled && llEnv != "0" && (hasNvidiaGpu() || llEnv == "1")) || screenTiming) {
+            const QString dir = findLayerDir();
+            if (!dir.isEmpty()) {
+                // a relaunch inherits the old value: drop earlier VeyAmux layer folders (old AppImage mounts) first
+                QStringList keep;
+                for (const QString& e : qEnvironmentVariable("VK_ADD_LAYER_PATH").split(':', Qt::SkipEmptyParts))
+                    if (!e.endsWith("/veyamux/vklayer") && e != dir) keep << e;
+                keep.prepend(dir);
+                qputenv("VK_ADD_LAYER_PATH", keep.join(':').toLocal8Bit());
+                lowLatencyLayer = dir + "/libVkLayer_veyamux_low_latency.so";
+            }
+        }
         vkInst = std::make_unique<QVulkanInstance>();
+        // (the layer path must be set before Qt first asks the loader, which it caches)
+        if (!lowLatencyLayer.isEmpty()) {
+            if (vkInst->supportedLayers().contains(QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency")))
+                vkInst->setLayers({QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency")});
+            else
+                lowLatencyLayer.clear();
+        }
         vkInst->setApiVersion(QVersionNumber(1, 3));
         QByteArrayList exts;
         if (vkInst->supportedExtensions().contains(QByteArrayLiteral("VK_EXT_debug_utils")))
@@ -303,17 +414,48 @@ int main(int argc, char** argv) {
     qmlRegisterType<VideoItem>("VeyAmux", 1, 0, "VideoItem");
     PlayerBridge player(findShaderDir());
     veyamux::GamepadInput gamepad;   // controllers for the menu (Select + Start); outlives the QML engine
+    veyamux::MediaLibrary media(&player);   // the Media and Games pages (outlive the QML engine too)
+    veyamux::GameLibrary games;
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("gamepad", &gamepad);
     // the demo scene swims with the controller while the menu is closed; Y jumps to the next viewpoint
     QObject::connect(&gamepad, &veyamux::GamepadInput::analog, &player, &PlayerBridge::demoPad);
     // PlayStation Remote Play: the controller to the console, the game's rumble back
     QObject::connect(&gamepad, &veyamux::GamepadInput::padState, &player, &PlayerBridge::psPad);
+    QObject::connect(&gamepad, &veyamux::GamepadInput::playerState, &player, &PlayerBridge::psPlayer);
+    QObject::connect(&player, &PlayerBridge::playersReset, &gamepad, &veyamux::GamepadInput::resetPlayers);
     QObject::connect(&player, &PlayerBridge::psRumble, &gamepad, &veyamux::GamepadInput::rumble);
     QObject::connect(&gamepad, &veyamux::GamepadInput::freeButton, &player, [&player](const QString& b) {
         if (b == "y" && player.demoActive()) player.demoPose(-1);
     });
     engine.rootContext()->setContextProperty("player", &player);
+    engine.addImageProvider("subs", PlayerBridge::subtitleImageProvider());
+    // the touchscreen off (System -> Click and touch): its touches, and the mouse clicks Qt makes from them, go nowhere
+    struct TouchFilter : QObject {
+        PlayerBridge* p;
+        explicit TouchFilter(PlayerBridge* pl) : p(pl) {}
+        bool eventFilter(QObject* o, QEvent* e) override {
+            if (p->touchEnabled()) return QObject::eventFilter(o, e);
+            switch (e->type()) {
+            case QEvent::TouchBegin: case QEvent::TouchUpdate: case QEvent::TouchEnd: case QEvent::TouchCancel:
+                return true;
+            case QEvent::MouseButtonPress: case QEvent::MouseButtonRelease: case QEvent::MouseButtonDblClick: case QEvent::MouseMove: {
+                const auto* d = static_cast<QMouseEvent*>(e)->pointingDevice();
+                return d && d->type() == QInputDevice::DeviceType::TouchScreen;
+            }
+            default:
+                return QObject::eventFilter(o, e);
+            }
+        }
+    };
+    static TouchFilter touchFilter(&player);
+    app.installEventFilter(&touchFilter);
+    QObject::connect(&games, &veyamux::GameLibrary::launch, &player,
+                     [&player, &games](const QString& core, const QString& rom, const QString& title, const QString& sys, bool resume) {
+                         player.openGame(core, rom, title, sys, games.biosFolder(), resume);
+                     });
+    engine.rootContext()->setContextProperty("media", &media);
+    engine.rootContext()->setContextProperty("games", &games);
     engine.rootContext()->setContextProperty("startPanel", startPanel);
     engine.rootContext()->setContextProperty("startDialog", startDialog);
     // a handheld PC (Steam Deck, ROG Ally, Legion Go, ...): the menu fills the whole window (Main.qml compactMenu)
@@ -329,8 +471,21 @@ int main(int argc, char** argv) {
     }();
     engine.rootContext()->setContextProperty("handheld", handheld);
     engine.rootContext()->setContextProperty("keepControls", !grabPath.isEmpty());
+    // Test hook: open the Media or Games page at start (VEYAMUX_TEST_PAGE=media | games, for screenshots)
+    engine.rootContext()->setContextProperty("testPage", qEnvironmentVariable("VEYAMUX_TEST_PAGE"));
+    // (VEYAMUX_TEST_MENU=<ms>: the menu opens then, with a game's controller layout shown - for screenshots)
+    engine.rootContext()->setContextProperty("testMenu", qEnvironmentVariableIntValue("VEYAMUX_TEST_MENU"));
+    engine.rootContext()->setContextProperty("testMoonlight", qEnvironmentVariable("VEYAMUX_TEST_MOONLIGHT"));
+    // the page to open on (System -> Start in), unless a capture card, a file or a dialog was asked for
+    engine.rootContext()->setContextProperty("startPageNow", capturePath.isEmpty() && openFile.isEmpty() && grabPath.isEmpty()
+                                                                 ? player.startPage() : QString());
     player.setVrrAtStart(vrrAtStart);
     player.setRunContext(vulkanUi, lsfgEnabled, lsfgCrashed);
+    // Test hook: the capture dialog's signal test with sample results (VEYAMUX_TEST_SIGNALTEST=1, for screenshots)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_SIGNALTEST")) player.sampleSignalTest();
+    // Test hook: the Full report written after a few seconds, its path on stdout (VEYAMUX_TEST_REPORT=1)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_REPORT"))
+        QTimer::singleShot(4000, &player, [&player] { std::printf("report: %s\n", qPrintable(player.saveReport("test"))); std::fflush(stdout); });
     engine.load(QUrl("qrc:/qml/Main.qml"));
     if (engine.rootObjects().isEmpty()) return 1;
     auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
@@ -343,6 +498,8 @@ int main(int argc, char** argv) {
         std::string err;
         if (live->init(err)) { player.setLiveVulkan(live.get()); player.setGpuDevice(QString::fromStdString(vkCtx->deviceName())); }
         else { qWarning("Zero-copy live path disabled: %s", err.c_str()); live.reset(); }
+        player.setLowLatency(new LowLatency(win, vkCtx.get(), lowLatencyLayer, &player));
+        if (live) player.setScreenTiming(new ScreenTiming(win, vkCtx.get(), lowLatencyLayer, live.get(), &player));
     }
     player.setWindow(win);
     player.setHdrOutputState(hdrOutSetting, false);   // until the swapchain test below says otherwise
@@ -470,12 +627,103 @@ int main(int argc, char** argv) {
         QTimer::singleShot(1500, [&] { player.toggleRecording(); });
         QTimer::singleShot(4500, [&] { player.toggleRecording(); player.saveReplay(); player.screenshot(); });
     }
+    // Test hook: the media client against a server (VEYAMUX_TEST_MEDIA=jellyfin:<url> or plex:<url>, see tests/mock_media_server.py)
+    if (const QString tm = qEnvironmentVariable("VEYAMUX_TEST_MEDIA"); !tm.isEmpty()) {
+        auto dump = [&media](const char* what) {
+            qInfo("TEST %s: %lld items", what, qlonglong(media.items().size()));
+            for (const auto& v : media.items()) {
+                const auto m = v.toMap();
+                qInfo("TEST   %s | %s | %s | %s", qPrintable(m.value("kind").toString()), qPrintable(m.value("title").toString()),
+                      qPrintable(m.value("sub").toString()), qPrintable(media.image(m.value("key").toString()).section('/', -1)));
+            }
+        };
+        const QString url = tm.section(':', 1);
+        if (tm.startsWith("plex:")) {
+            QSettings q;
+            q.setValue("media/servers/plex-test/kind", "plex");
+            q.setValue("media/servers/plex-test/name", "MockPlex");
+            q.setValue("media/servers/plex-test/token", "plex-secret-token");
+            q.setValue("media/servers/plex-test/uris", QStringList{"http://127.0.0.1:1", url});
+            QTimer::singleShot(300, [&media] { media.select("plex-test"); });
+        } else {
+            QTimer::singleShot(300, [&media, url] { media.addJellyfin(url, "u", "pw"); });
+        }
+        // root -> a library (its categories) -> Categories -> the first genre -> play the first film
+        QTimer::singleShot(2500, [&media, dump] { dump("root"); media.openItem(1); });
+        QTimer::singleShot(3500, [&media, dump] { dump("library"); media.openItem(3); });
+        QTimer::singleShot(5000, [&media, dump] { dump("genres"); media.openItem(0); });
+        // (VEYAMUX_TEST_MEDIA_STAY=<s>: stay on the list that long first, as someone looking through it)
+        const int stay = qEnvironmentVariableIntValue("VEYAMUX_TEST_MEDIA_STAY") * 1000;
+        QTimer::singleShot(6500 + stay, [&media, dump] { dump("genre"); media.play(0, false); });
+        QTimer::singleShot(8300 + stay, [&media] { media.thumbAt(1.5); });   // (fetched now, there at 9 s)
+        QTimer::singleShot(9000 + stay, [&media, &player] {
+            qInfo("TEST playing: hasMedia %d position %.2f fromLibrary %d title %s", player.hasMedia(), player.position(),
+                  media.playingFromLibrary(), qPrintable(player.title()));
+            const QVariantMap th = media.thumbAt(1.5);
+            qInfo("TEST extras: %lld segments, next \"%s\", seek bar pictures %d, thumbAt(1.5) %s", qlonglong(media.segments().size()),
+                  qPrintable(media.nextTitle()), media.hasThumbs(), qPrintable(th.value("url").toString().section('/', -1)));
+            media.stopPlayback();
+        });
+        QTimer::singleShot(10500 + stay, [&media, dump] { dump("after"); media.search("Test"); });
+        QTimer::singleShot(12000 + stay, [&media, dump] {
+            qInfo("TEST thumbAt again: %s", qPrintable(media.thumbAt(1.5).value("url").toString().section('/', -1)));
+            dump("search");
+            QCoreApplication::quit();
+        });
+    }
+    // Test hook: start a game from the Games page (VEYAMUX_TEST_GAME=<the game's file>)
+    if (const QString tg = qEnvironmentVariable("VEYAMUX_TEST_GAME"); !tg.isEmpty())
+        QTimer::singleShot(1500, [&games, tg] { games.play(tg); });
+    // (VEYAMUX_TEST_AUDIO=<stream>: switch to that sound track after 2 s)
+    if (const int ta = qEnvironmentVariableIntValue("VEYAMUX_TEST_AUDIO"); ta > 0)
+        QTimer::singleShot(2000, [&player, ta] {
+            const double before = player.position();
+            player.setAudioTrack(ta);
+            qInfo("TEST audio: track %d, at %.2f s (was %.2f), %lld tracks, %lld subtitle tracks", player.audioTrack(), player.position(), before,
+                  qlonglong(player.audioTracks().size()), qlonglong(player.subtitleTracks().size()));
+        });
+    // (VEYAMUX_TEST_DEMO=1: the demo scene at 720p 30 fps after 0.5 s)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_DEMO")) QTimer::singleShot(500, [&player] { player.openDemo(30, 720); });
+    // (VEYAMUX_TEST_GAME_SEARCH=<text>: search the games after 2 s and say how many were found)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_GAME_SEARCH"))
+        QTimer::singleShot(2000, [&games] {
+            games.search(qEnvironmentVariable("VEYAMUX_TEST_GAME_SEARCH"));
+            const QVariantList it = games.items();
+            qInfo("TEST game search: %lld found, first %s", qlonglong(it.size()), it.isEmpty() ? "-" : qPrintable(it.first().toMap().value("title").toString()));
+            games.clearSearch();
+            qInfo("TEST game search cleared: %s, %lld games", qPrintable(games.current()), qlonglong(games.items().size()));
+        });
+    // (VEYAMUX_TEST_LAG=1: the longest the UI thread was busy, every 2 s - the controller waits that long)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_LAG")) {
+        auto* lagT = new QTimer(&app);
+        auto last = std::make_shared<QElapsedTimer>(), win = std::make_shared<QElapsedTimer>();
+        auto worst = std::make_shared<qint64>(0);
+        last->start(); win->start();
+        QObject::connect(lagT, &QTimer::timeout, [last, win, worst] {
+            *worst = std::max(*worst, last->restart() - 20);
+            if (win->elapsed() >= 2000) { qInfo("TEST lag: %lld ms", qlonglong(*worst)); *worst = 0; win->restart(); }
+        });
+        lagT->start(20);
+    }
+    // (VEYAMUX_TEST_ARTWORK=<folder>: write the Steam library artwork there and quit)
+    if (const QString ta = qEnvironmentVariable("VEYAMUX_TEST_ARTWORK"); !ta.isEmpty()) {
+        const auto art = veyamux::steam::artwork();
+        for (auto it = art.begin(); it != art.end(); ++it) it.value().save(ta + "/grid" + it.key() + ".png");
+        return 0;
+    }
+    // (VEYAMUX_TEST_COVERS=1: fetch the box art at start)
+    if (qEnvironmentVariableIsSet("VEYAMUX_TEST_COVERS")) QTimer::singleShot(2500, [&games] { games.downloadCovers(); });
     // --capture last: the card used last time (Steam / Game Mode shortcut)
     if (capturePath == "last") capturePath = player.lastCaptureDevice();
     if (!capturePath.isEmpty()) QTimer::singleShot(0, [&] { player.openCaptureAuto(capturePath); });
     if (!openFile.isEmpty()) QTimer::singleShot(0, [&] { player.openPath(openFile); });
     if (!grabPath.isEmpty()) {
-        QTimer::singleShot(9000, [&] {
+        // (VEYAMUX_GRAB_SIZE=1920x1080: the window's size for the picture, for the README's screenshots)
+        if (const QString gs = qEnvironmentVariable("VEYAMUX_GRAB_SIZE"); gs.contains('x'))
+            win->resize(gs.section('x', 0, 0).toInt(), gs.section('x', 1).toInt());
+        // (VEYAMUX_GRAB_AT=<ms>: when the picture is taken, 9 s if not set)
+        const int grabAt = qEnvironmentVariableIsSet("VEYAMUX_GRAB_AT") ? qEnvironmentVariableIntValue("VEYAMUX_GRAB_AT") : 9000;
+        QTimer::singleShot(grabAt, [&] {
             win->grabWindow().save(grabPath);
             QCoreApplication::quit();
         });

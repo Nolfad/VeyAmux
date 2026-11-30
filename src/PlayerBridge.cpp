@@ -1,7 +1,13 @@
 #include "PlayerBridge.h"
+#include "GameLibrary.h"
+#include <QPixmap>
+#include <QCursor>
 #include "Sandbox.h"
 #include "DemoSource.h"
 #include "RemotePlay.h"
+#include "Moonlight.h"
+#include "Xcloud.h"
+#include "Libretro.h"
 #include "PulseDevices.h"
 #include <cstring>
 #include <QLocale>
@@ -31,6 +37,7 @@
 #include <unistd.h>
 #include "DisplayVrr.h"
 #include "LsfgInstall.h"
+#include "Fsr4Addon.h"
 #include "SteamShortcut.h"
 #include "Watcher.h"
 #include <QDateTime>
@@ -48,6 +55,46 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
     setTheme(local.value("ui/theme", original.value("ui/theme", "vice")).toString());
     // the game's rumble (Remote Play) goes to the controller (main.cpp: psRumble -> GamepadInput::rumble)
     veyamux::remoteplay::setRumbleCallback([this](int low, int high) {
+        QMetaObject::invokeMethod(this, [this, low, high] { emit psRumble(low, high); }, Qt::QueuedConnection);
+    });
+    // a GeForce NOW stream that closes gives its cloud PC back
+    connect(this, &PlayerBridge::closing, this, [this] {
+        if (veyamux::CaptureSource::isGfn(curDevice_.toStdString())) gfnEndSession();
+        // a GeForce NOW ad closed before its end: reported as cancelled, and the queue is left (the free tier needs it)
+        if (!gfnAdId_.isEmpty() && !gfnAdClosing_) {
+            gfnReportAd("cancel", "user");
+            gfnAdsDone_.insert(gfnAdId_);
+            gfnAdId_.clear();
+            QTimer::singleShot(0, this, [this] {
+                gfnCancel();
+                gfnSet("ready", L("The ad was closed, so the queue was left (the free tier needs it)",
+                                  "Reklamen blev lukket, så køen blev forladt (gratis-niveauet kræver den)"));
+            });
+        }
+        // the Xbox Cloud browser goes with its stream
+        if (veyamux::CaptureSource::isXcloud(curDevice_.toStdString())) { xcStopBrowser(); veyamux::xcloud::stopListening(); }
+    });
+    // a GeForce NOW ad: its end, pause and resume go to the core
+    connect(this, &PlayerBridge::ended, this, [this] {
+        if (gfnAdId_.isEmpty()) return;
+        gfnReportAd("finish");
+        gfnAdsDone_.insert(gfnAdId_);
+        gfnAdId_.clear();
+        gfnAdClosing_ = true;
+        closeMedia();
+        gfnAdClosing_ = false;
+        gfnPoll();   // the queue again (or the next ad, or the game)
+    });
+    connect(this, &PlayerBridge::playingChanged, this, [this] {
+        if (gfnAdId_.isEmpty() || !gfnAdStarted_ || !engine_.isOpen()) return;
+        const bool playing = engine_.playing();
+        if (!playing && !gfnAdPaused_) { gfnAdPaused_ = true; gfnReportAd("pause"); }
+        else if (playing && gfnAdPaused_) { gfnAdPaused_ = false; gfnReportAd("resume"); }
+    });
+    veyamux::xcloud::setRumbleCallback([this](int low, int high) {
+        QMetaObject::invokeMethod(this, [this, low, high] { emit psRumble(low, high); }, Qt::QueuedConnection);
+    });
+    veyamux::moonlight::setRumbleCallback([this](int low, int high) {
         QMetaObject::invokeMethod(this, [this, low, high] { emit psRumble(low, high); }, Qt::QueuedConnection);
     });
     setLanguageChoice(local.value("ui/lang", original.value("ui/lang", "auto")).toString());
@@ -97,6 +144,7 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
         }, Qt::QueuedConnection);
     };
     cb.onLiveFrame = [this](veyamux::RawFrame& f) { if (liveVk_) liveVk_->submit(f); };
+    cb.onReleaseLive = [this] { if (liveVk_) liveVk_->dropPending(); };
     cb.onAudio = [this](const int16_t* pcm, int frames, std::chrono::steady_clock::time_point t) {
         meter_.push(pcm, frames);   // the source's sound, before volume and mute (also what recordings/streams get)
         rec_->pushAudio(pcm, frames, t);
@@ -126,6 +174,7 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
     engine_.setCallbacks(cb);
     engine_.setAudioSink(audioOutput().toStdString());
     engine_.setNormalize(normalize());
+    engine_.setSurround(surround());
     applyEnhance();
     {
         QSettings q;
@@ -135,6 +184,8 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
         compareSeconds_ = std::clamp(q.value("rec/compareSeconds", 15).toInt(), 5, 120);
         if (q.value("rec/replay", false).toBool()) setReplay(true);
     }
+    // the track lists follow the source (a game after a film has none)
+    connect(this, &PlayerBridge::mediaChanged, this, &PlayerBridge::subtitlesChanged);
     tick_.setInterval(100);
     connect(&tick_, &QTimer::timeout, this, [this] {
         if (rec_->recording() || rec_->streaming()) emit recTick();
@@ -142,6 +193,8 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
         checkHighRate();
         checkOverRefresh();
         updatePixelGrid();
+        pollRetroMessage();
+        updateSubtitle();
         if (demoActive_) {
             const double p = veyamux::demo::progress();
             if (p != demoProgress_) {
@@ -169,12 +222,12 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
             if (qEnvironmentVariableIsSet("VEYAMUX_DEBUG_FG"))
                 qInfo("timing:%s", qPrintable(timingText(liveVk_->gpuMs(), liveVk_->gpuStageMs(), liveVk_->lastMs(), pipe)));
             gpuName_ = L("Vulkan (shared with the UI)", "Vulkan (delt med brugerfladen)");
-            upError_ = (s_.upscaler == veyamux::Upscaler::AmdFsr3 || s_.upscaler == veyamux::Upscaler::NvidiaDlss) ? translateMessage(liveVk_->lastUpError()) : QString();
+            upError_ = (s_.upscaler == veyamux::Upscaler::AmdFsr3 || s_.upscaler == veyamux::Upscaler::AmdFsr4 || s_.upscaler == veyamux::Upscaler::NvidiaDlss) ? translateMessage(liveVk_->lastUpError()) : QString();
             updateLsfgMultiplier();
             emit statsChanged();
             return;
         }
-        upError_ = (s_.upscaler == veyamux::Upscaler::AmdFsr3 || s_.upscaler == veyamux::Upscaler::NvidiaDlss) ? translateMessage(QString::fromStdString(st.upError)) : QString();
+        upError_ = (s_.upscaler == veyamux::Upscaler::AmdFsr3 || s_.upscaler == veyamux::Upscaler::AmdFsr4 || s_.upscaler == veyamux::Upscaler::NvidiaDlss) ? translateMessage(QString::fromStdString(st.upError)) : QString();
         updateLsfgMultiplier();
         perf_ = delayText(st.gpuActive ? std::max(0.0, double(st.gpuMs)) + st.processMs : st.processMs, false, QSize(st.outW, st.outH))
                 + (st.dropped ? QString(" · %1 %2").arg(st.dropped).arg(L("dropped", "tabt")) : QString());
@@ -185,6 +238,39 @@ PlayerBridge::PlayerBridge(const QString& shaderDir, QObject* parent)
     // updates: asked by itself a few seconds after the start (not while the first picture is being set up)
     if (inAppUpdatesEnabled() && autoUpdateCheck() && qEnvironmentVariable("VEYAMUX_NO_UPDATE_CHECK") != "1")
         QTimer::singleShot(8000, this, [this] { checkForUpdate(false); });
+    // Steam's gamescope session (SteamOS, Big Picture as a session): frame generation was reported to stop a few
+    // seconds after the mouse stops, and to come back when it moves. When the pointer is hidden and still, gamescope
+    // changes how it puts the window on screen. So while frame generation runs there, the pointer is never fully
+    // hidden (an all-but-transparent one, see setPointerHidden) and it is moved one pixel and back every two seconds,
+    // which VeyAmux itself ignores (syntheticMove). VEYAMUX_GAMESCOPE_KEEPALIVE=0 turns it off.
+    gamescope_ = inGamescope() || qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("gamescope", Qt::CaseInsensitive);
+    if (gamescope_ && qEnvironmentVariable("VEYAMUX_GAMESCOPE_KEEPALIVE") != "0") {
+        auto* keep = new QTimer(this);
+        connect(keep, &QTimer::timeout, this, [this] {
+            if (s_.frameGen == veyamux::FrameGenMode::Off || !hasMedia()) return;
+            const QPoint p = QCursor::pos();
+            nudgeUntil_.start();
+            QCursor::setPos(p + QPoint(p.x() > 0 ? -1 : 1, 0));
+            QCursor::setPos(p);
+        });
+        keep->start(2000);
+    }
+}
+
+bool PlayerBridge::syntheticMove() const { return nudgeUntil_.isValid() && nudgeUntil_.elapsed() < 250; }
+
+void PlayerBridge::setPointerHidden(bool hidden) {
+    if (!gamescope_ || qEnvironmentVariable("VEYAMUX_GAMESCOPE_KEEPALIVE") == "0") return;   // QML hides it itself
+    if (hidden == pointerHidden_) return;
+    pointerHidden_ = hidden;
+    if (hidden) {
+        // one pixel at the lowest alpha: nothing to see, but gamescope still has a pointer to draw
+        QImage img(1, 1, QImage::Format_ARGB32);
+        img.fill(qRgba(0, 0, 0, 1));
+        QGuiApplication::setOverrideCursor(QCursor(QPixmap::fromImage(img), 0, 0));
+    } else {
+        QGuiApplication::restoreOverrideCursor();
+    }
 }
 
 void PlayerBridge::updateDisplayIdle() {
@@ -195,8 +281,10 @@ void PlayerBridge::updateDisplayIdle() {
 PlayerBridge::~PlayerBridge() {
     saveSettings();
     veyamux::remoteplay::setRumbleCallback({});
+    veyamux::moonlight::setRumbleCallback({});
+    veyamux::xcloud::setRumbleCallback({});
     // a running Remote Play task (registration, wake-up: up to ~40 s) is not waited for
-    psQuit_->store(true);
+    psQuit_->close();
     if (psWorker_.joinable()) psWorker_.detach();
     veyamux::remoteplay::stopDiscovery();
     if (liveVk_) { liveVk_->setStream(-1, nullptr); liveVk_->setRecord(-1, nullptr); }
@@ -367,8 +455,7 @@ void PlayerBridge::toggleCompare() {
     const int fps = int(std::lround(c.contentFps > 1 ? c.contentFps : engine_.info().fps));
     QString what;
     if (s_.enabled && s_.scale > 1.001f) {
-        static const char* names[] = {"SGSR", "FSR 3.1", "FSR 1", "NIS", "DLSS SR"};
-        what = QString(" · %1 %2×").arg(names[std::clamp(int(s_.upscaler), 0, 4)]).arg(double(s_.scale));
+        what = QString(" · %1 %2×").arg(veyamux::upscalerName(s_.upscaler)).arg(double(s_.scale));
     }
     const QString a = L("Original", "Original") + (fps > 0 ? QString(" · %1 fps").arg(fps) : QString());
     const QString b = "VeyAmux" + what;
@@ -454,15 +541,22 @@ void PlayerBridge::updateOverlay() {
         if (liveVulkanActive() && liveVk_->pipelineMs() > 0) s += L(" · delay %1 ms", " · forsinkelse %1 ms").arg(liveVk_->pipelineMs(), 0, 'f', 1);
         const auto st = engine_.stats();
         if (st.dropped) s += L(" · %1 dropped", " · %1 tabt").arg(st.dropped);
+        if (const auto cs = engine_.captureStats(); !cs.decodePath.empty()) {
+            // MJPEG: where it is decoded and what one picture costs (the card's own compressing is not measurable)
+            s += L("\nMJPEG decoded on: %1 · %2 ms per picture", "\nMJPEG afkodet på: %1 · %2 ms pr. billede")
+                     .arg(QString::fromStdString(cs.decodePath)).arg(cs.decodeMs, 0, 'f', 1);
+            if (cs.copyMs > 0.05) s += L(" (fetching %1 ms)", " (hentning %1 ms)").arg(cs.copyMs, 0, 'f', 1);
+            if (cs.corrupt) s += L(" · %1 broken", " · %1 i stykker").arg(cs.corrupt);
+        }
         if (engine_.isLive() && s_.pacingRepair && s_.frameGen != veyamux::FrameGenMode::Off) {
             if (!pacingClock_.isValid() || pacingClock_.elapsed() >= 1000) {
                 pacingShown_ = engine_.pacingRepairShare();
                 pacingClock_.start();
             }
             if (pacingShown_ >= 0)
-                s += L("\nFrame pacing repair: %1 % of the pictures moved to an even rhythm (+1 refresh of delay)",
-                       "\nRetter billedrytme: %1 % af billederne flyttet til en jævn rytme (+1 skærmopdatering forsinkelse)")
-                         .arg(int(std::lround(pacingShown_ * 100)));
+                s += L("\nFrame pacing repair: %1 % of the pictures moved to an even rhythm (held %2 ms)",
+                       "\nRetter billedrytme: %1 % af billederne flyttet til en jævn rytme (holdt %2 ms)")
+                         .arg(int(std::lround(pacingShown_ * 100))).arg(engine_.pacingHoldMs(), 0, 'f', 1);
         }
         // Remote Play: the delay from the console, as far as it can be measured (the console's own encoding cannot;
         // a PS5 / PS4 typically needs 5-10 ms for it)
@@ -476,6 +570,16 @@ void PlayerBridge::updateOverlay() {
                      .arg(net + rp.decodeMs + vey, 0, 'f', 0).arg(rp.mbit, 0, 'f', 1).arg(rp.loss * 100.0, 0, 'f', 1);
             if (rp.framesLost) r += L(" · %1 frames lost", " · %1 billeder tabt").arg(rp.framesLost);
             r += rp.hwDecode ? L(" · decoded on the GPU (VA-API)", " · afkodet på grafikkortet (VA-API)")
+                             : L(" · decoded on the CPU", " · afkodet på processoren");
+            s += r;
+        }
+        if (const auto ml = veyamux::moonlight::stats(); ml.active) {
+            const double vey = liveVulkanActive() ? liveVk_->pipelineMs() : 0;
+            QString r = L("\nMoonlight: network %1 ms (round trip %2) · decoding %3 ms · VeyAmux %4 ms · %5",
+                          "\nMoonlight: netværk %1 ms (rundtur %2) · afkodning %3 ms · VeyAmux %4 ms · %5")
+                            .arg(ml.rttMs / 2, 0, 'f', 1).arg(ml.rttMs, 0, 'f', 1).arg(ml.decodeMs, 0, 'f', 1).arg(vey, 0, 'f', 1)
+                            .arg(QString::fromStdString(ml.codec) + (ml.hdr ? " HDR" : ""));
+            r += ml.hwDecode ? L(" · decoded on the GPU (VA-API)", " · afkodet på grafikkortet (VA-API)")
                              : L(" · decoded on the CPU", " · afkodet på processoren");
             s += r;
         }
@@ -706,7 +810,7 @@ void PlayerBridge::loadSettings() {
     obsFile_ = q.value("obs/file").toString();
     s_.enabled = q.value("enh/enabled", true).toBool();
     s_.scale = float(q.value("enh/scale", 4.0 / 3.0).toDouble());
-    s_.upscaler = veyamux::Upscaler(std::clamp(q.value("enh/upscaler", 4).toInt(), 0, 4));
+    s_.upscaler = veyamux::upscalerFromSetting(q.value("enh/upscaler", 4).toInt());
     s_.fxaa = q.value("enh/fxaa", false).toBool();
     s_.deflicker = q.value("enh/deflicker", false).toBool();
     s_.retroTv = q.value("enh/retroTv", false).toBool();
@@ -745,6 +849,7 @@ void PlayerBridge::loadSettings() {
 }
 
 void PlayerBridge::saveSettings() {
+    if (bench_.running) s_ = bench_.saved;   // never keep a benchmark step's settings
     QSettings q;
     q.setValue("enh/enabled", s_.enabled); q.setValue("enh/scale", double(s_.scale)); q.setValue("enh/upscaler", int(s_.upscaler));
     q.setValue("enh/retroTv", s_.retroTv); q.setValue("enh/retroLines", s_.retroLines);
@@ -793,9 +898,16 @@ QString PlayerBridge::delayText(double ms, bool live, QSize size) {
         delaySum_ = 0; delayN_ = 0;
         delayClock_.start();
     }
+    // A picture that hardly moves (a console's dashboard): the few new pictures say little about the delay in a game
+    QString still;
+    if (live) {
+        const auto c = engine_.liveContent();
+        if (c.staticPicture || (c.contentFps > 0.5 && c.contentFps < 12.0))
+            still = L(" · still picture, the figure is from a few pictures", " · stillestående billede, tallet bygger på få billeder");
+    }
     return (live ? L("Delay in VeyAmux: %1 ms", "Forsinkelse i VeyAmux: %1 ms") : L("Processing: %1 ms per picture", "Behandling: %1 ms pr. billede"))
                .arg(delayShown_, 0, 'f', 1)
-           + QString("  (%1×%2)").arg(size.width()).arg(size.height());
+           + QString("  (%1×%2)").arg(size.width()).arg(size.height()) + still;
 }
 
 QString PlayerBridge::timingText(float gpu, const std::array<float, veyamux::GpuTimer::kStages>& st, double cpuMs, double pipeMs) const {
@@ -804,8 +916,8 @@ QString PlayerBridge::timingText(float gpu, const std::array<float, veyamux::Gpu
     t += QString(" · CPU %1 ms").arg(cpuMs, 0, 'f', 2);
     if (pipeMs > 0) t += L(" · in VeyAmux %1 ms", " · i VeyAmux %1 ms").arg(pipeMs, 0, 'f', 1);
     if (gpu >= 0) {
-        static const char* en[] = {"input", "noise red.", "FXAA", "upscale", "finish", "OBS"};
-        static const char* da[] = {"ind", "støjred.", "FXAA", "opskal.", "afslut.", "OBS"};
+        static const char* en[] = {"input", "noise red.", "FXAA", "upscale", "finish", "OBS", "frame gen."};
+        static const char* da[] = {"ind", "støjred.", "FXAA", "opskal.", "afslut.", "OBS", "frame gen."};
         QStringList parts;
         for (int i = 0; i < veyamux::GpuTimer::kStages; ++i)
             if (st[size_t(i)] >= 0) parts << QString("%1 %2").arg(L(en[i], da[i])).arg(double(st[size_t(i)]), 0, 'f', 2);
@@ -814,9 +926,12 @@ QString PlayerBridge::timingText(float gpu, const std::array<float, veyamux::Gpu
     return t;
 }
 
-// A 120 Hz capture (signal mode or a game running at ~120 fps) needs no generated frames: 2x would ask for 240 fps,
-// more than the display shows, and only adds latency and GPU load. Frame generation is paused (multiplier 1, the
-// setting itself is kept) after 1 s at >= 95 fps and resumes after 2 s below 80 fps.
+// A game that is already about as fast as the screen needs no generated frames: 120 fps × 2 on a 120 Hz screen asks for
+// 240 pictures it cannot show, and only adds latency and GPU load. On a 240 Hz screen the same 120 fps signal doubled
+// is exactly what it shows, so it keeps going. Frame generation is paused (multiplier 1, the setting itself is kept)
+// after 1 s with the generated rate above 1.5 × the screen's refresh, and resumes after 2 s below 1.3 × (on a 120 Hz
+// screen with 2×: pause above 90 fps, resume below 78 fps, as the old fixed 95/80).
+
 void PlayerBridge::updatePixelGrid() {
     if (!s_.pixelActive() || s_.pixelGrid != 1 || !engine_.isOpen() || !engine_.isLive()) { gridStable_ = 0; return; }
     const auto c = engine_.liveContent();
@@ -838,8 +953,10 @@ void PlayerBridge::checkHighRate() {
         const bool share = engine_.info().videoCodec == "PipeWire";
         rate = std::max(share ? 0.0 : engine_.info().fps, c.staticPicture ? 0.0 : c.contentFps);
     }
-    const bool high = live && rate >= 95.0;
-    const bool low = !live || rate < 80.0;
+    const double mult = s_.frameGen == veyamux::FrameGenMode::LsfgFixed3 ? 3.0 : 2.0;
+    const double hz = std::max(30.0, displayHz());
+    const bool high = live && rate * mult > 1.5 * hz;
+    const bool low = !live || rate * mult < 1.3 * hz;
     fgHighTicks_ = high ? fgHighTicks_ + 1 : 0;
     fgLowTicks_ = low ? fgLowTicks_ + 1 : 0;
     bool change = false;
@@ -852,11 +969,12 @@ void PlayerBridge::checkHighRate() {
         // lsfg-vk cannot pause: say once that it keeps going and how to stop it
         if (fgPaused_ && !lsfgHighNoticed_) {
             lsfgHighNoticed_ = true;
-            showNotice(L("120 Hz signal: Lossless Scaling keeps generating frames. Set frame generation to Off to stop it",
-                         "120 Hz-signal: Lossless Scaling laver stadig billeder. Sæt frame generation til Fra for at stoppe den"));
+            showNotice(L("The game is already as fast as the screen: Lossless Scaling keeps generating frames. Set frame generation to Off to stop it",
+                         "Spillet er allerede lige så hurtigt som skærmen: Lossless Scaling laver stadig billeder. Sæt frame generation til Fra for at stoppe den"));
         }
     } else if (s_.frameGen == veyamux::FrameGenMode::FsrFree || s_.frameGen == veyamux::FrameGenMode::NvidiaVfg) {
-        showNotice(fgPaused_ ? L("120 Hz signal: frame generation paused", "120 Hz-signal: frame generation sat på pause")
+        showNotice(fgPaused_ ? L("The game is already as fast as the screen: frame generation paused",
+                                 "Spillet er allerede lige så hurtigt som skærmen: frame generation sat på pause")
                              : L("Frame generation resumed", "Frame generation kører igen"));
     }
     updateLsfgMultiplier();
@@ -914,6 +1032,12 @@ QString PlayerBridge::mediaInfo() const {
     const auto& i = engine_.info();
     if (!engine_.isOpen()) return {};
     QStringList p;
+    if (retroActive_) {   // a game: the emulator, the console's own picture size and rate
+        const auto r = veyamux::retro::info();
+        p << QString::fromStdString(r.core).trimmed();
+        if (r.w > 0) p << QString("%1×%2 @ %3 fps").arg(r.w).arg(r.h).arg(r.fps, 0, 'f', 2) + outputFpsText(r.fps);
+        return p.join(" · ");
+    }
     if (i.hasVideo && engine_.isLive()) {
         // A capture card always sends its fixed signal (e.g. 3840x2160 @ 60): lead with what the game actually renders
         // (measured frame rate, estimated resolution with "~"), the signal after it.
@@ -954,15 +1078,49 @@ void PlayerBridge::showNotice(const QString& s) {
 
 bool PlayerBridge::openUrl(const QUrl& url) { return openPath(url.isLocalFile() ? url.toLocalFile() : url.toString()); }
 
-bool PlayerBridge::openPath(const QString& path) {
-    std::string err;
-    openFile_ = path;
+bool PlayerBridge::openPath(const QString& path) { return openMedia(path, {}); }
+
+bool PlayerBridge::openStream(const QString& url, const QString& headers, const QString& title) {
+    const bool ok = openMedia(url, headers);
+    if (ok && !title.isEmpty()) { streamTitle_ = title; emit mediaChanged(); }
+    return ok;
+}
+
+void PlayerBridge::closeMedia() {
+    if (engine_.isOpen()) emit closing();
+    if (liveVk_) liveVk_->setActive(false);
+    if (portal_) portal_->closeSession();
+    engine_.close();
+    { QMutexLocker l(&imgMutex_); image_ = QImage(); }
     demoActive_ = false;
+    retroActive_ = false;
+    retroKeys_ = 0;
+    veyamux::retro::setKeys(0);
+    openFile_.clear();
+    streamTitle_.clear();
+    setStatus({});
+    emit mediaChanged();
+    lastPlaying_ = false;
+    emit playingChanged();
+}
+
+bool PlayerBridge::openMedia(const QString& path, const QString& headers) {
+    std::string err;
+    if (engine_.isOpen() && !reopening_) emit closing();
+    if (!reopening_) subData_.clear();
+    lastPath_ = path;
+    lastHeaders_ = headers;
+    engine_.setPreferredAudioLanguage(QSettings().value("audio/lang").toString().toStdString());
+    // a server stream is not reopened after a restart (its token is in the headers)
+    openFile_ = headers.isEmpty() ? path : QString();
+    if (!reopening_) streamTitle_.clear();
+    demoActive_ = false;
+    retroActive_ = false;
     if (liveVk_) liveVk_->setActive(false);
     { QMutexLocker l(&imgMutex_); image_ = QImage(); }
     // the picture goes straight to the window's Vulkan frame when it can (VEYAMUX_FILE_GPU=0: the CPU way)
     const bool zeroCopy = liveVk_ != nullptr && qEnvironmentVariable("VEYAMUX_FILE_GPU") != "0";
-    if (!engine_.open(path.toStdString(), err, zeroCopy)) {
+    if (!engine_.open(path.toStdString(), err, zeroCopy, headers.toStdString())) {
         setStatus(translateMessage(QString::fromStdString(err)));
         emit mediaChanged();
         return false;
@@ -979,6 +1137,7 @@ bool PlayerBridge::openPath(const QString& path) {
     engine_.setMuted(muted_);
     applyEnhance();
     setStatus({});
+    subtitlesOpened(headers.isEmpty() ? path : QString());
     emit mediaChanged();
     engine_.play();
     lastPlaying_ = true;
@@ -1006,9 +1165,9 @@ void PlayerBridge::applyEnhance() { engine_.setEnhance(s_); if (liveVk_) liveVk_
 void PlayerBridge::setEnhance(bool v) { s_.enabled = v; applyEnhance(); }
 void PlayerBridge::setScale(double v) { s_.scale = float(qBound(1.0, v, 4.0)); applyEnhance(); }
 void PlayerBridge::setUpscaler(int v) {
-    v = std::clamp(v, 0, 4);
-    if (int(s_.upscaler) == v) return;
-    s_.upscaler = veyamux::Upscaler(v);
+    const auto u = veyamux::upscalerFromSetting(v);
+    if (s_.upscaler == u) return;
+    s_.upscaler = u;
     applyEnhance();
 }
 void PlayerBridge::setFxaa(bool v) { s_.fxaa = v; applyEnhance(); }
@@ -1072,6 +1231,11 @@ QStringList PlayerBridge::profiles() const {
 }
 
 QString PlayerBridge::signalKey() const {
+    // a game: its console is the "signal", so a profile bound while a SNES game runs is used for every SNES game
+    if (retroActive_) {
+        const veyamux::GameSystem* g = veyamux::gameSystem(retroSystem_);
+        return "Games: " + (g ? QString::fromUtf8(g->name) : retroSystem_);
+    }
     if (!engine_.isLive()) return {};
     const auto& i = engine_.info();
     return QString("%1x%2@%3 %4").arg(i.width).arg(i.height).arg(std::lround(i.fps)).arg(QString::fromStdString(i.videoCodec));
@@ -1117,7 +1281,7 @@ bool PlayerBridge::loadProfile(const QString& name) {
     if (!q.contains(g + "scale")) return false;
     s_.enabled = q.value(g + "enabled", true).toBool();
     s_.scale = float(q.value(g + "scale", 1.0).toDouble());
-    s_.upscaler = veyamux::Upscaler(std::clamp(q.value(g + "upscaler", 0).toInt(), 0, 4));
+    s_.upscaler = veyamux::upscalerFromSetting(q.value(g + "upscaler", 0).toInt());
     s_.fxaa = q.value(g + "fxaa", false).toBool();
     s_.deflicker = q.value(g + "deflicker", false).toBool();
     s_.fxaaQuality = std::clamp(q.value(g + "fxaaQuality", 1).toInt(), 0, 2);
@@ -1228,12 +1392,49 @@ QString PlayerBridge::captureHelp() const {
     return {};
 }
 
+// Favourite signals: up to three modes the user marked, kept in "cap/favorites" with the most recently used first.
+// They head the mode list in that order (so the first is the one used last); the rest follow in the built-in order.
+namespace {
+QString modeKey(const veyamux::CaptureMode& m) {
+    return QStringLiteral("%1:%2x%3@%4").arg(m.fourcc).arg(m.w).arg(m.h).arg(std::lround(m.fps * 100));
+}
+constexpr int kMaxFavorites = 3;
+}
+
+QString PlayerBridge::captureModeKey(const veyamux::CaptureMode& m) { return modeKey(m); }
+
 QVariantList PlayerBridge::captureModes(const QString& path) {
     lastModes_ = veyamux::listCaptureModes(path.toStdString());
+    const QStringList favs = QSettings().value("cap/favorites").toStringList();
+    std::vector<veyamux::CaptureMode> front;
+    for (const QString& f : favs)
+        for (auto it = lastModes_.begin(); it != lastModes_.end(); ++it)
+            if (modeKey(*it) == f) { front.push_back(*it); lastModes_.erase(it); break; }
+    const bool recommendedFirst = front.empty();
+    lastModes_.insert(lastModes_.begin(), front.begin(), front.end());
     QVariantList out;
-    for (const auto& m : lastModes_) out << QString::fromStdString(m.label);
+    for (size_t i = 0; i < lastModes_.size(); ++i) {
+        QVariantMap e;
+        e["label"] = QString::fromStdString(lastModes_[i].label);
+        e["favorite"] = i < front.size();
+        e["recommended"] = recommendedFirst && i == 0;
+        out << e;
+    }
     return out;
 }
+
+bool PlayerBridge::toggleFavoriteMode(int modeIndex) {
+    if (modeIndex < 0 || modeIndex >= int(lastModes_.size())) return false;
+    QStringList favs = QSettings().value("cap/favorites").toStringList();
+    const QString k = modeKey(lastModes_[size_t(modeIndex)]);
+    if (favs.contains(k)) favs.removeAll(k);
+    else if (favs.size() >= kMaxFavorites) return false;   // full: the user removes one first
+    else favs.prepend(k);
+    QSettings().setValue("cap/favorites", favs);
+    return true;
+}
+
+int PlayerBridge::maxFavoriteModes() const { return kMaxFavorites; }
 
 namespace {
 // i18n/messages.json: { "<language>": { "<English text>": "<translation>" } }
@@ -1331,8 +1532,14 @@ QString PlayerBridge::lastCaptureDevice() const {
     // the same card may come back under another /dev/videoN after being re-plugged
     QSettings q;
     const QString dev = q.value("cap/device").toString(), name = q.value("cap/name").toString();
+    if (veyamux::CaptureSource::isDemo(dev.toStdString())) return {};   // saved by 1.9 and earlier: the start screen instead
+    // Remote Play (saved by 2.2.2 and earlier) is not reopened: a console asleep or out of reach would keep every start
+    // away from the start screen; the start screen's card connects it in one press
+    if (veyamux::CaptureSource::isRemotePlay(dev.toStdString())) return {};
     if (!name.isEmpty() && veyamux::watch::cardName(dev) != name)
         if (const QString d = veyamux::watch::findDeviceByName(name); !d.isEmpty()) return d;
+    // a capture card that is not plugged in (a handheld away from the desk): the start screen, not an error
+    if (dev.startsWith("/dev/") && !QFileInfo::exists(dev)) return {};
     return dev;
 }
 
@@ -1349,6 +1556,10 @@ QString PlayerBridge::lastCaptureAudio() const { return QSettings().value("cap/a
 
 bool PlayerBridge::openCapture(const QString& path, int modeIndex, const QString& audioSource) {
     if (modeIndex < 0 || modeIndex >= int(lastModes_.size())) { setStatus(L("No capture mode selected", "Ingen capture-tilstand valgt")); return false; }
+    // a favourite that is used moves to the top of the favourites
+    QStringList favs = QSettings().value("cap/favorites").toStringList();
+    const QString k = modeKey(lastModes_[size_t(modeIndex)]);
+    if (favs.contains(k) && favs.first() != k) { favs.removeAll(k); favs.prepend(k); QSettings().setValue("cap/favorites", favs); }
     return startCapture(path, lastModes_[size_t(modeIndex)], audioSource);
 }
 
@@ -1373,25 +1584,38 @@ void PlayerBridge::openScreenCast(const QString& audioSource, bool useLast) {
 
 bool PlayerBridge::startCapture(const QString& path, const veyamux::CaptureMode& mode, const QString& audioSource) {
     const bool screenCast = veyamux::CaptureSource::isScreenCast(path.toStdString());
+    if (engine_.isOpen()) emit closing();
+    openFile_.clear();
+    streamTitle_.clear();
     demoActive_ = veyamux::CaptureSource::isDemo(path.toStdString());
+    retroActive_ = veyamux::CaptureSource::isRetro(path.toStdString());
     veyamux::demo::releaseAll();
     if (!screenCast && portal_) portal_->closeSession();   // a capture card replaces the shared window
     std::string err;
     { QMutexLocker l(&imgMutex_); image_ = QImage(); }
     if (liveVk_) liveVk_->setActive(false);
     const bool zeroCopy = liveVk_ != nullptr;
+    engine_.setMjpegDecode(sig_.decodeOverride >= 0 ? sig_.decodeOverride : QSettings().value("cap/mjpegDecode", 0).toInt());
     if (!engine_.openCapture(path.toStdString(), mode, audioSource.toStdString(), err, zeroCopy)) {
+        qWarning("Capture %s (%s) did not start: %s", qPrintable(path), mode.label.c_str(), err.c_str());
+        lastCaptureError_ = QString::fromStdString(err);
         setStatus(translateMessage(QString::fromStdString(err)));
         if (screenCast && portal_) portal_->closeSession();
         emit mediaChanged();
         return false;
     }
     curMode_ = screenCast || veyamux::CaptureSource::isDemo(path.toStdString()) || veyamux::CaptureSource::isRemotePlay(path.toStdString())
-                   ? veyamux::CaptureMode{} : mode;
+                   || retroActive_ ? veyamux::CaptureMode{} : mode;
     curDevice_ = path;
     curAudio_ = audioSource;
-    QSettings q; q.setValue("cap/device", screenCast ? QStringLiteral("screencast") : path); q.setValue("cap/audio", audioSource);
-    if (const QString n = screenCast ? QString() : veyamux::watch::cardName(path); !n.isEmpty()) q.setValue("cap/name", n);   // for the plug-in watcher
+    QSettings q;
+    // The demo is not remembered as the last source: the Steam shortcut starts with --capture last, and trying the demo
+    // once (on a handheld without a capture card, say) would otherwise make every later start load Abyssal Garden.
+    if (!veyamux::CaptureSource::isDemo(path.toStdString()) && !veyamux::CaptureSource::isRemotePlay(path.toStdString()) && !retroActive_) {
+        q.setValue("cap/device", screenCast ? QStringLiteral("screencast") : path);
+        q.setValue("cap/audio", audioSource);
+    }
+    if (const QString n = screenCast || retroActive_ ? QString() : veyamux::watch::cardName(path); !n.isEmpty()) q.setValue("cap/name", n);   // for the plug-in watcher
     updateLsfgMultiplier();
     if (engine_.info().height > 0) aspect_ = double(engine_.info().width) / engine_.info().height;
     if (zeroCopy) { liveVk_->setSettings(s_); liveVk_->setActive(true); }
@@ -1414,6 +1638,8 @@ bool PlayerBridge::openCaptureAuto(const QString& path) {
         openDemo(p.value(0).toInt(), p.size() > 1 ? p.at(1).toInt() : 1080);
         return true;
     }
+    if (veyamux::CaptureSource::isGfn(path.toStdString()) || veyamux::CaptureSource::isXcloud(path.toStdString())) return false;
+    if (veyamux::CaptureSource::isMoonlight(path.toStdString())) { mlResume(path.mid(3)); return true; }
     if (veyamux::CaptureSource::isRemotePlay(path.toStdString())) { psConnect(path.mid(3)); return true; }
     QString card;
     for (const auto& d : veyamux::listCaptureDevices()) if (QString::fromStdString(d.path) == path) card = QString::fromStdString(d.name);
@@ -1497,6 +1723,49 @@ void PlayerBridge::refreshLsfg() {
     }
 }
 
+QString PlayerBridge::fsr4InstalledDir() { return fsr4addon::installedDir(); }
+
+int PlayerBridge::fsr4State() const {
+    if (!liveVk_ || !liveVk_->fsr4Supported(nullptr)) return 0;
+    if (fsr4Busy_) return 2;
+    if (!fsr4Dir_.isEmpty()) return 3;
+    return fsr4addon::available() ? 1 : 4;
+}
+
+void PlayerBridge::installFsr4() {
+    if (fsr4Busy_) return;
+    fsr4Busy_ = true;
+    fsr4Text_ = L("Downloading FSR 4 (about 10 MB)…", "Henter FSR 4 (ca. 10 MB)…");
+    emit fsr4Changed();
+    std::thread([this, quit = psQuit_] {
+        auto last = std::make_shared<std::atomic<int>>(-1);
+        const auto r = fsr4addon::install([this, quit, last](int pc) {
+            if (quit->load() || pc / 5 == last->load() / 5) return;
+            last->store(pc);
+            quit->post(this, [this, pc] {
+                fsr4Text_ = L("Downloading FSR 4 (about 10 MB)… %1 %", "Henter FSR 4 (ca. 10 MB)… %1 %").arg(pc);
+                emit fsr4Changed();
+            });
+        });
+        if (quit->load()) return;
+        quit->post(this, [this, r] {
+            qInfo("FSR 4: %s", qPrintable(r.message));
+            fsr4Busy_ = false;
+            if (r.ok) {
+                fsr4Dir_ = fsr4addon::installedDir();
+                if (liveVk_) liveVk_->setFsr4Dir(fsr4Dir_);
+                engine_.setFsr4Dir(fsr4Dir_.toStdString());
+                fsr4Text_.clear();
+                showNotice(L("FSR 4 installed", "FSR 4 installeret"));
+                applyEnhance();   // a failed attempt before the download is tried again
+            } else {
+                fsr4Text_ = L("Could not install FSR 4: ", "Kunne ikke installere FSR 4: ") + r.message;
+            }
+            emit fsr4Changed();
+        });
+    }).detach();
+}
+
 void PlayerBridge::installLsfg() {
     if (lsfgInstall_ == "busy") return;
     lsfgAutoTried_ = true;
@@ -1509,14 +1778,14 @@ void PlayerBridge::installLsfg() {
         const auto r = lsfg::installV2([this, quit, last](int pc) {
             if (quit->load() || pc / 5 == last->load() / 5) return;
             last->store(pc);
-            QMetaObject::invokeMethod(this, [this, pc] {
+            quit->post(this, [this, pc] {
                 if (lsfgInstall_ != "busy") return;
                 lsfgInstallText_ = L("Downloading lsfg-vk 2 from builds.lsfg-vk.dev… %1 %", "Henter lsfg-vk 2 fra builds.lsfg-vk.dev… %1 %").arg(pc);
                 emit lsfgChanged();
-            }, Qt::QueuedConnection);
+            });
         });
         if (quit->load()) return;   // VeyAmux closed meanwhile
-        QMetaObject::invokeMethod(this, [this, r] {
+        quit->post(this, [this, r] {
             qInfo("Lossless Scaling: %s", qPrintable(r.message));
             lsfgInstall_ = r.ok ? "done" : "error";
             if (r.ok) {
@@ -1530,7 +1799,7 @@ void PlayerBridge::installLsfg() {
             }
             lsfg_ = lsfg::detect(QSettings().value("lsfg/folder").toString());
             emit lsfgChanged();
-        }, Qt::QueuedConnection);
+        });
     }).detach();
 }
 
@@ -1630,7 +1899,12 @@ void PlayerBridge::restartWithSource() {
         if (old[i] == "--probe-ui" || old[i] == "--fullscreen" || !old[i].startsWith("--")) continue;
         args << old[i];
     }
-    if (engine_.isOpen() && engine_.isLive()) args << "--capture" << "last";
+    // (a game is not started again: the emulator would lose what is not saved)
+    // (the demo and Remote Play are not "last": passed as they are, so a restart from the menu reconnects them)
+    if (engine_.isOpen() && engine_.isLive() && !retroActive_)
+        if (!veyamux::CaptureSource::isGfn(curDevice_.toStdString()) && !veyamux::CaptureSource::isXcloud(curDevice_.toStdString()))   // (a cloud seat cannot be taken up again here)
+            args << "--capture" << (demoActive_ || veyamux::CaptureSource::isRemotePlay(curDevice_.toStdString()) ? curDevice_ : QStringLiteral("last"));
+
     else if (engine_.isOpen() && !openFile_.isEmpty()) args << openFile_;
     if (window_ && window_->visibility() == QWindow::FullScreen) args << "--fullscreen";
     engine_.close();   // release the capture card before the new instance opens it
@@ -1682,6 +1956,44 @@ QString PlayerBridge::translateMessage(const QString& msg) const {
         return table.value(fasterPrefix).toString() + translateMessage(msg.sliced(fasterPrefix.size()));
     // messages from the engine start with one of these English texts; the rest (a path, a reason) is kept
     static const char* const prefixes[] = {
+        "The PC sent no answer Moonlight understands",
+        "The PC no longer knows this device: pair it again",
+        "The PC answered: ",
+        "The PC's certificate changed: pair it again",
+        "The PC does not answer (is Sunshine running?)",
+        "Could not reach the PC: ",
+        "That is not a Sunshine / GameStream PC",
+        "No identity for Moonlight",
+        "The PC refused the pairing",
+        "The PC is already pairing with another device: try again",
+        "Pairing failed (step ",
+        "The PC's answer is not signed by its certificate",
+        "Wrong PIN",
+        "The app was started by another device: quit it there",
+        "Another app is running on the PC: quit it first",
+        "Start the app in the Moonlight window first",
+        "Another Moonlight stream is still running",
+        "Moonlight could not connect to the PC",
+        "Moonlight could not connect (",
+        "The PC ended the stream",
+        "No picture from the PC (a firewall may block UDP 47998-48000)",
+        "The PC shows protected content that cannot be streamed",
+        "The connection to the PC was lost (error ",
+        "Could not load the GeForce NOW streamer: ",
+        "The GeForce NOW streamer is not the expected version",
+        "The graphics card cannot decode GeForce NOW's video with Vulkan (see the streamer log)",
+        "The GeForce NOW streamer could not start",
+        "The GeForce NOW streamer did not answer: ",
+        "The GeForce NOW streamer refused the graphics device",
+        "Could not prepare the GeForce NOW picture copy",
+        "The graphics card stopped while copying GeForce NOW's picture",
+        "The GeForce NOW streamer is not loaded",
+        "Start the game in the GeForce NOW window first",
+        "The GeForce NOW streamer refused the session",
+        "The GeForce NOW add-on is not published yet",
+        "The graphics card cannot use GeForce NOW's decoded video",
+        "GeForce NOW's pictures could not be recorded",
+        "GeForce NOW's stream could not start: ",
         "Audio unavailable: ",
         "Capture audio unavailable: ",
         "Audio output unavailable: ",
@@ -1729,6 +2041,17 @@ QString PlayerBridge::translateMessage(const QString& msg) const {
         "That address has no login code (it should contain \"code=\")",
         "No access token from PlayStation Network (the code is used once: log in again)",
         "PlayStation Network sent no account number", "PlayStation Network answered ",
+        // games (Libretro.cpp)
+        "State saved", "State loaded", "No saved state yet", "Could not save the state", "Could not load the state",
+        "This emulator cannot save states", "The emulator could not start the game (a missing BIOS file? See the BIOS folder)",
+        "The zip file holds no game this emulator can run", "Could not load the emulator core: ", "The game was closed", "Disc changed", "Continued where you left off", "Run-ahead does not work with this emulator",
+        // (RetroRemote.cpp; the longer ones first, they start alike)
+        "The emulator crashed while starting the game", "The emulator crashed", "The emulator did not start the game",
+        "Could not start the emulator: ", "Could not start the emulator",
+        // RetroAchievements (Achievements.cpp)
+        "Achievement unlocked: ", "All achievements in this game unlocked", "Achievements unlocked so far: ",
+        "RetroAchievements sign-in failed: sign in again on the Games page",
+        "This emulator needs OpenGL: ",
     };
     for (const char* en : prefixes) {
         const QString e = QString::fromUtf8(en);

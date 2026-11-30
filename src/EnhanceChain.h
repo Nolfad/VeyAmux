@@ -1,15 +1,17 @@
 // VeyAmux for Linux - GPU enhancement chain built from the original Veyra (Windows) HLSL shaders (compiled to SPIR-V).
-//   RGBA8 -> RgbToLinear -> [AaLuma+AaFxaa] -> [SGSR, AMD FSR 1, NIS or AMD FSR 3.1 upscale] -> [Sharpen/Grade] -> ScaleBlit(sRGB encode) -> RGBA8
+//   RGBA8 -> RgbToLinear -> [AaLuma+AaFxaa] -> [SGSR, NIS, AMD FSR 3.1 or AMD FSR 4 upscale] -> [Sharpen/Grade] -> ScaleBlit(sRGB encode) -> RGBA8
 #pragma once
 #include <chrono>
 #include <atomic>
 #include <mutex>
 #include "FsrUpscaler.h"
 #include "DlssUpscaler.h"
+#include "Fsr4Upscaler.h"
 #include "FsrFrameGen.h"
 #include "NvidiaVfg.h"
 #include "MotionEstimator.h"
 #include "GpuTimer.h"
+#include "GpuCounters.h"
 #include <array>
 #include "VkContext.h"
 #include <map>
@@ -26,16 +28,22 @@ enum class FrameGenMode { Off = 0, LsfgFixed = 2, LsfgFixed3 = 3, FsrFree = 5, N
 // Denoisers (run first, on the source-size linear image, before FXAA/upscaling/sharpening).
 enum class Denoise { Off = 0, Spatial = 1, Temporal = 2, Both = 3 };
 // Upscaling method used when scale > 1. AmdFsr3 falls back to SGSR if FidelityFX cannot run.
-enum class Upscaler { Sgsr = 0, AmdFsr3 = 1, AmdFsr1 = 2, Nis = 3, NvidiaDlss = 4 };   // NIS = NVIDIA Image Scaling (spatial, any GPU)   // FSR 1 = EASU + RCAS (spatial, one frame)
+// Persisted identifiers in the NVIDIA fork (never renumber existing selections).
+enum class Upscaler { Sgsr = 0, AmdFsr3 = 1, AmdFsr1 = 2, Nis = 3, NvidiaDlss = 4, AmdFsr4 = 5 };
+inline Upscaler upscalerFromSetting(int v) { return v >= 0 && v <= 5 ? Upscaler(v) : Upscaler::Sgsr; }
+inline const char* upscalerName(Upscaler u) {
+    switch (u) { case Upscaler::AmdFsr3: return "FSR 3.1"; case Upscaler::AmdFsr1: return "FSR 1"; case Upscaler::Nis: return "NIS"; case Upscaler::NvidiaDlss: return "DLSS SR"; case Upscaler::AmdFsr4: return "FSR 4"; default: return "SGSR"; }
+}
 
 struct EnhanceSettings {
     bool enabled = true;
     float scale = 1.0f;       // output scale factor (>=1)
     Upscaler upscaler = Upscaler::Sgsr;
     bool fxaa = false;
+    bool fsr4Int8 = false;    // FSR 4 on the INT8 network even where the FP8 one (matrix units) can run (benchmark)
     bool deflicker = false;   // anti-flicker: calms pixels that flicker between frames (LxDeflicker)
     // FSR 3.1 at the native size (scale 1): AMD's "native AA", i.e. temporal anti-aliasing
-    bool fsrNativeAa() const { return enabled && upscaler == Upscaler::AmdFsr3 && scale <= 1.001f && !retroTv && !pixelPerfect; }
+    bool fsrNativeAa() const { return enabled && (upscaler == Upscaler::AmdFsr3 || upscaler == Upscaler::AmdFsr4) && scale <= 1.001f && !retroTv && !pixelPerfect; }
     Denoise denoise = Denoise::Off;
     int denoiseStrength = 1;  // 0 light, 1 medium, 2 strong
     float hdrPeak = 1000.0f;  // HDR capture (P010): brightest level of the source in nits, tone-mapped to SDR white
@@ -77,7 +85,7 @@ struct EnhanceSettings {
     bool fsrFg() const { return frameGen == FrameGenMode::FsrFree && !fgPaused; }
 
     bool isIdentity() const {
-        return !retroTv && !pixelPerfect && (!enabled || (scale <= 1.001f && !fxaa && !deflicker && upscaler != Upscaler::AmdFsr3 &&
+        return !retroTv && !pixelPerfect && (!enabled || (scale <= 1.001f && !fxaa && !deflicker && upscaler != Upscaler::AmdFsr3 && upscaler != Upscaler::AmdFsr4 &&
                             denoise == Denoise::Off && sharpen <= 0.001f && exposure == 0.0f &&
                             contrast == 1.0f && saturation == 1.0f && !detailActive()));
     }
@@ -92,6 +100,7 @@ struct LiveInput {
     size_t size = 0;
     int w = 0, h = 0, stride = 0;     // stride in bytes (Y-plane stride for NV12)
     bool fullRange = false;
+    bool reuse = false;   // a redraw: the last uploaded picture is still on the GPU (no data; the capture buffer is back)
 };
 
 class EnhanceChain {
@@ -121,10 +130,24 @@ public:
     // Measured GPU time (Vulkan timestamps), smoothed: total and per stage; -1 when not available.
     float gpuMs() const { return timer_.totalMs(); }
     std::array<float, GpuTimer::kStages> gpuStageMs() const { return timer_.stageMs(); }
+    GpuTimer::Sums gpuSums() const { return timer_.sums(); }
+    void resetGpuSums() { timer_.resetSums(); counters_.reset(); }
+    // VeyAmux Debug: hardware counters (VK_KHR_performance_query)
+    bool countersAvailable() const { return counters_.available(); }
+    bool setCountersEnabled(bool on) { return counters_.setEnabled(on); }
+    std::vector<GpuCounters::Value> counterValues() const { return counters_.values(); }
     std::string upError() const { return upError_; }
     FsrUpscaler* upscaler() { return fsrUp_.get(); }   // test hook
+    // AMD FSR 4: the add-on's folder (empty = not installed); whether this GPU can run it
+    void setFsr4Dir(const std::string& dir) { std::lock_guard l(fsr4M_); fsr4Dir_ = dir; }
+    bool fsr4Supported(std::string* why = nullptr) const { return Fsr4Upscaler::supported(ctx_, why); }
+    bool fsr4Fp8Supported(std::string* why = nullptr) const { return Fsr4Upscaler::fp8Supported(ctx_, why); }
+    // "FP8" / "INT8" while FSR 4 runs (else empty), and why it is not FP8
+    std::string fsr4Path() const { std::lock_guard l(fsr4M_); return fsr4Path_; }
+    std::string fsr4Fp8Why() const { std::lock_guard l(fsr4M_); return fsr4Fp8Why_; }
     uint64_t liveGeneration() const { return liveGen_; }
-    void resetHistory() { upHistory_ = false; nrHistory_ = false; dfHistory_ = false; }
+    // a jump in the timeline (seek, new source): no temporal pass may blend across it, frame generation included
+    void resetHistory() { upHistory_ = false; nrHistory_ = false; dfHistory_ = false; mvPrev_ = false; fgReset_ = true; hudReset_ = true; }
     static void outputSize(int w, int h, const EnhanceSettings& s, int& ow, int& oh);
 
     // OBS stream (live path): when maxHeight >= 0, every displayed image is downscaled to fit
@@ -194,7 +217,7 @@ private:
     uint32_t pqFrame_ = 0;
     void retire(ImageRes& img);
     void collectRetired();
-    bool ensureLive(int w, int h, int ow, int oh, std::string& error, int dw = 0, int dh = 0);
+    bool ensureLive(int w, int h, int ow, int oh, std::string& error, int dw = 0, int dh = 0, size_t inputBytes = 0);
     bool loadKernel(const std::string& name, std::string& error);
     bool ensureResources(int w, int h, int ow, int oh, std::string& error, int dw = 0, int dh = 0);
     int dw_ = 0, dh_ = 0;   // out8_'s size: the window fit (LxFit) or ow x oh
@@ -211,6 +234,10 @@ private:
     std::unique_ptr<FsrUpscaler> fsrUp_;
     std::unique_ptr<DlssUpscaler> dlssUp_;
     Upscaler previousUpscaler_ = Upscaler::Sgsr;
+    std::unique_ptr<Fsr4Upscaler> fsr4Up_;
+    std::string fsr4Dir_;
+    std::string fsr4Path_, fsr4Fp8Why_;
+    mutable std::mutex fsr4M_;   // fsr4Dir_ is set from the UI thread, fsr4Path_ read from it
     std::unique_ptr<FsrFrameGen> fg_;
     std::unique_ptr<NvidiaVfg> nvidiaVfg_;
     FrameGenMode fgMode_ = FrameGenMode::Off;
@@ -236,6 +263,7 @@ private:
     // denoisers
     std::unique_ptr<MotionEstimator> nrMotion_;
     GpuTimer timer_;
+    GpuCounters counters_;   // VeyAmux Debug: hardware counters around the live work (when switched on)
     ImageRes nrOut_, nrHist_[2];
     int nrCur_ = 0;
     bool nrHistory_ = false;          // the temporal denoiser has a previous result of this sequence
@@ -245,6 +273,9 @@ private:
     ImageRes dfOut_, dfPrev_[2], dfAl_[2], dfPrev2_[2];
     int dfCur_ = 0;
     bool dfHistory_ = false;
+    bool mvPrev_ = false;
+    bool uploadValid_ = false;   // the raw upload images hold the last live picture (LiveInput::reuse)
+    int upW_ = 0, upH_ = 0, upFmt_ = -1;   // the shared motion estimator saw the previous frame (else its next field starts over)
     const ImageRes* recordDeflicker(const ImageRes* in, const ImageRes* mv);
     bool upHistory_ = false;          // FSR upscaling has seen the previous frame of this sequence
     std::string upError_;

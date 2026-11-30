@@ -160,10 +160,13 @@ int PlayerBridge::psFps() const { return QSettings().value("ps/fps", 60).toInt()
 void PlayerBridge::setPsFps(int f) { QSettings().setValue("ps/fps", f <= 30 ? 30 : 60); emit psChanged(); }
 bool PlayerBridge::psHdr() const { return QSettings().value("ps/hdr", false).toBool(); }
 void PlayerBridge::setPsHdr(bool v) { QSettings().setValue("ps/hdr", v); emit psChanged(); }
-bool PlayerBridge::psActive() const { return engine_.isOpen() && engine_.info().videoCodec == "Remote Play"; }
+bool PlayerBridge::psActive() const {
+    return engine_.isOpen() && (engine_.info().videoCodec == "Remote Play" || engine_.info().videoCodec == "Moonlight" ||
+                                engine_.info().videoCodec == "GeForce NOW" || engine_.info().videoCodec == "Xbox Cloud");
+}
 
 void PlayerBridge::psSay(const QString& message, bool error) {
-    psMessage_ = message;
+    psMessage_ = error ? translateMessage(message) : message;   // (the engine's and Moonlight's English messages)
     psMessageError_ = error;
     emit psChanged();
 }
@@ -179,11 +182,11 @@ void PlayerBridge::psRun(const QString& busy, std::function<void(QString&, bool&
         bool error = false;
         work(message, error);
         if (quit->load()) return;   // VeyAmux closed meanwhile
-        QMetaObject::invokeMethod(this, [this, message, error, done] {
+        quit->post(this, [this, message, error, done] {
             psBusy_.clear();
             psSay(message, error);
             if (done) done();
-        }, Qt::QueuedConnection);
+        });
     });
 }
 
@@ -224,11 +227,11 @@ void PlayerBridge::psSetLogin(const QString& input) {
     }
     const std::string url = t.toStdString();
     psRun(L("Asking PlayStation Network for your account ID...", "Spørger PlayStation Network om dit konto-ID..."),
-          [this, url](QString& msg, bool& err) {
+          [this, url, quit = psQuit_](QString& msg, bool& err) {
               std::string id, e;
               if (rp::psnAccountId(url, id, e)) {
                   const QString acc = QString::fromStdString(id);
-                  QMetaObject::invokeMethod(this, [acc] { QSettings().setValue("ps/accountId", acc); }, Qt::QueuedConnection);
+                  quit->post(this, [acc] { QSettings().setValue("ps/accountId", acc); });
                   msg = L("PlayStation account saved", "PlayStation-konto gemt");
               } else {
                   msg = L("Login failed: ", "Login mislykkedes: ") + translateMessage(QString::fromStdString(e));
@@ -257,11 +260,11 @@ void PlayerBridge::psRegister(const QString& id, const QString& pin) {
     const std::string account = QSettings().value("ps/accountId").toString().toStdString();
     if (account.empty()) { psSay(L("Log in to PlayStation Network first", "Log ind på PlayStation Network først"), true); return; }
     const uint32_t p = digits.toUInt();
-    psRun(L("Registering with the console...", "Registrerer hos konsollen..."), [this, console, account, p](QString& msg, bool& err) {
+    psRun(L("Registering with the console...", "Registrerer hos konsollen..."), [this, console, account, p, quit = psQuit_](QString& msg, bool& err) {
         rp::Registered r;
         std::string e;
         if (rp::registerConsole(console, account, p, r, e)) {
-            QMetaObject::invokeMethod(this, [this, r] { saveConsole(r); emit psChanged(); }, Qt::QueuedConnection);
+            quit->post(this, [this, r] { saveConsole(r); emit psChanged(); });
             msg = L("Registered: ", "Registreret: ") + QString::fromStdString(r.name);
         } else {
             msg = translateMessage(QString::fromStdString(e));
@@ -333,6 +336,3 @@ void PlayerBridge::psConnect(const QString& id) {
     });
 }
 
-void PlayerBridge::psPad(quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2) {
-    rp::setController(buttons, lx, ly, rx, ry, l2, r2);
-}

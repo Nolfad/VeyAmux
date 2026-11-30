@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace veyamux { struct RawFrame; }
+#include "NetStream.h"
 
 namespace veyamux::remoteplay {
 
@@ -71,18 +71,17 @@ struct StreamConfig {
 // The console the next "ps:<id>" capture connects to (set by the UI before startCapture).
 void setStreamConfig(const StreamConfig& cfg);
 
-class Stream {
+class Stream : public NetStream {
 public:
     Stream();
-    ~Stream();
-    bool open(const std::string& path, std::string& error);   // "ps:<id>"
-    void close();
-    enum class Result { Frame, Timeout, Error };
-    Result readLatest(RawFrame& out, int timeoutMs, std::string& error);
-    int width() const;
-    int height() const;
-    double fps() const;
-    std::string name() const;
+    ~Stream() override;
+    bool open(const std::string& path, std::string& error) override;   // "ps:<id>"
+    void close() override;
+    Result readLatest(RawFrame& out, int timeoutMs, std::string& error) override;
+    int width() const override;
+    int height() const override;
+    double fps() const override;
+    std::string name() const override;
     struct Impl;
 private:
     std::unique_ptr<Impl> p_;

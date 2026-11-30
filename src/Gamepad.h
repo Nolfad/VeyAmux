@@ -50,6 +50,12 @@ signals:
     // while the menu is closed: the whole controller in PlayStation layout (for Remote Play): buttons as
     // remoteplay::Button bits, sticks -1..1, triggers 0..1. All zero when the menu opens.
     void padState(quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
+    // the same per controller, for games with several players: a controller becomes player 1, 2, 3 or 4 by its
+    // first press (so Steam Input's copy of a controller, whose presses are dropped as duplicates, takes no place)
+    void playerState(int player, quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
+
+public slots:
+    void resetPlayers();   // a new game: the next presses decide the players again
 
 private:
     struct Pad {
@@ -63,7 +69,18 @@ private:
         bool touchpad = false;           // a DualSense / DualShock 4 touchpad: only its click is used
         int ffFd = -2;                   // for rumble (-2: not opened yet, -1: not possible)
         int ffId = -1;
+        // this controller alone (games with several players)
+        int player = -1;
+        bool twin = false;               // a copy of another controller (Steam Input's): never a player of its own
+        bool lastMirrored = true;        // its last press was sent by another controller too
+        quint32 ps = 0;
+        double ax[6]{};
+        bool trig[2]{};
+        bool analogTrig[2]{};            // L2 / R2 have an axis: their digital button is ignored (else any touch = full)
     };
+    void padKey(Pad& p, int code, bool down, bool dup);
+    void markTwins(const QString& firstPath, const QString& laterPath);
+    void emitPlayer(const Pad& p);
     void scan();
     void addPad(const QString& path, bool test);
     void removePad(const QString& path);
@@ -77,7 +94,8 @@ private:
     // Steam Input (Bazzite, SteamOS) adds a virtual copy of each controller: the same press then arrives from two
     // devices. A press already seen from another device within a few milliseconds is dropped.
     struct Seen { QString path; qint64 ms = -1; };
-    QHash<int, Seen> seen_;              // key: event code * 4 + value (+ 1)
+    QHash<int, Seen> seen_;
+    QHash<QString, int> pairStreak_;     // "pathA|pathB": presses in a row both sent              // key: event code * 4 + value (+ 1)
     QElapsedTimer clock_;
 
     QHash<QString, Pad*> pads_;

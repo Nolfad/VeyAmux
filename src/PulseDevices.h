@@ -17,4 +17,8 @@ struct Device {
 std::vector<Device> sinks(int timeoutMs = 2000);
 std::vector<Device> sources(int timeoutMs = 2000);
 
+// The sink of a DualSense connected by USB, with its card switched to the 4-channel profile (the haptic actuators are
+// channels 3 and 4). Empty when there is none (Bluetooth: the DualSense has no sound card there) or no sound server.
+std::string dualSenseHapticSink(int timeoutMs = 2000);
+
 } // namespace veyamux::pulse
