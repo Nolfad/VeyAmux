@@ -49,16 +49,40 @@ if [[ -n $(git ls-files -u -- RELEASE_NOTES.md) ]]; then
 fi
 
 # Upstream stamps a numeric version in main.cpp; the fork stamps the release at build time.
-# Ignore just an upstream literal version bump, then let Git merge all other edits normally.
+# Normalize just an upstream literal version bump (direct or diagnostics-based), then
+# let Git merge all other edits normally. Keep the incoming version when the fork
+# shares the literal; otherwise preserve the fork's version override.
 if [[ -n $(git ls-files -u -- src/main.cpp) ]]; then
     if git show :1:src/main.cpp > "$tmp/base" && git show :2:src/main.cpp > "$tmp/fork" && git show :3:src/main.cpp > "$tmp/upstream"; then
-        literal='^[[:blank:]]*QCoreApplication::setApplicationVersion\("[0-9]+(\.[0-9]+)+"\);[[:blank:]]*$'
+        literal='^[[:blank:]]*QCoreApplication::setApplicationVersion\(("[0-9]+(\.[0-9]+)+"|veyamux::diag::buildVersion\("[0-9]+(\.[0-9]+)+"\))\);[[:blank:]]*$'
         if [[ $(grep -Ec "$literal" "$tmp/base" || true) == 1 && $(grep -Ec "$literal" "$tmp/upstream" || true) == 1 ]]; then
             old_line=$(grep -E "$literal" "$tmp/base")
-            sed -E "s|$literal|$old_line|" "$tmp/upstream" > "$tmp/normalized"
+            sed -E "s~$literal~$old_line~" "$tmp/upstream" > "$tmp/normalized"
             if git merge-file -p "$tmp/fork" "$tmp/base" "$tmp/normalized" > "$tmp/merged"; then
-                cat "$tmp/merged" > src/main.cpp
+                if grep -Fxq "$old_line" "$tmp/merged"; then
+                    new_line=$(grep -E "$literal" "$tmp/upstream")
+                    sed -E "s~$literal~$new_line~" "$tmp/merged" > src/main.cpp
+                else
+                    cat "$tmp/merged" > src/main.cpp
+                fi
                 git add -- src/main.cpp
+            fi
+        fi
+    fi
+fi
+# This fork changes only the homepage in the upstream AppStream metadata. If
+# a release bump conflicts nearby, reapply that exact change (never choose an
+# entire side when other metadata edits would be lost).
+meta=packaging/veyamux.metainfo.xml
+if [[ -n $(git ls-files -u -- "$meta") ]]; then
+    if git show ":1:$meta" > "$tmp/meta-base" && git show ":2:$meta" > "$tmp/meta-fork" && git show ":3:$meta" > "$tmp/meta-upstream"; then
+        homepage='<url type="homepage">https://github.com/8BiTw0LF/VeyAmux</url>'
+        fork_homepage='<url type="homepage">https://github.com/Nolfad/VeyAmux</url>'
+        if [[ $(grep -Fc "$homepage" "$tmp/meta-base" || true) == 1 && $(grep -Fc "$homepage" "$tmp/meta-upstream" || true) == 1 ]]; then
+            sed "s|$homepage|$fork_homepage|" "$tmp/meta-base" > "$tmp/meta-normalized"
+            if cmp -s "$tmp/meta-normalized" "$tmp/meta-fork"; then
+                sed "s|$homepage|$fork_homepage|" "$tmp/meta-upstream" > "$meta"
+                git add -- "$meta"
             fi
         fi
     fi
