@@ -24,6 +24,12 @@ runs:
           libpulse-dev libva-dev libpipewire-0.3-dev mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 xvfb xauth \
           libssl-dev libcurl4-openssl-dev libjson-c-dev libminiupnpc-dev libevent-dev libopus-dev zlib1g-dev libarchive-dev python3-cryptography
 
+    - name: Verify persisted frame generation and upscaler modes
+      shell: bash
+      run: |
+        g++ -std=c++20 -Wall -Wextra -I src -I third_party/vulkan-headers/include tests/framegen_settings_test.cpp -o "$RUNNER_TEMP/framegen-settings-test"
+        "$RUNNER_TEMP/framegen-settings-test"
+
     - name: Build AppImage
       env:
         GITHUB_TOKEN: ${{ github.token }}

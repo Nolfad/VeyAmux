@@ -54,4 +54,10 @@ void configureEnvironment(bool enable);
 
 constexpr const char* kProfileName = "VeyAmux";
 
+// The afmf-linux layer (github.com/serialexperimentslainnnn/afmf-linux, VK_LAYER_AFMF) installed by the user: its
+// manifest, or empty. VeyAmux never ships it.
+QString afmfLayer();
+// Before the Vulkan instance exists: AFMF_ENABLE=1 for VeyAmux's window, or DISABLE_AFMF=1 to keep it away.
+void configureAfmf(bool enable);
+
 } // namespace lsfg

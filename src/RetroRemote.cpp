@@ -39,6 +39,9 @@ struct Shared {
     std::atomic<uint32_t> pad[4];
     std::atomic<int16_t> axes[4][4];
     std::atomic<uint32_t> keys;
+    std::atomic<uint32_t> pointer;                   // the touchscreen: x | y << 16, and (bit 0 of pointerDown) down
+    std::atomic<uint32_t> pointerDown;
+    std::atomic<uint32_t> gunPos[2], gunBtn[2];      // light guns: x | y << 16, and the kGun* buttons
     std::atomic<int> runAhead, rewind, rewinding, paused;
     std::atomic<uint64_t> audioRead;                 // sound frames VeyAmux took
     // the child -> VeyAmux
@@ -50,6 +53,7 @@ struct Shared {
     double infoFps, infoRate;
     int infoW, infoH;
     float infoAspect;
+    int infoGuns;
     std::atomic<uint64_t> audioWritten;              // sound frames the child put in the ring
     int16_t ring[kRing * 2];
     std::atomic<uint64_t> frameSeq;                  // the newest picture is in slot frameSeq % kSlots
@@ -85,7 +89,7 @@ std::string packGame(const Game& g) {
     std::string s;
     for (const std::string* f : {&g.core, &g.rom, &g.title, &g.systemDir, &g.saveDir, &g.stateDir}) s += *f + kSep;
     s += std::to_string(g.stickAsDpad) + kSep + std::to_string(g.resume) + kSep + std::to_string(g.runAhead) + kSep + std::to_string(g.rewind);
-    s += kSep + g.raUser + kSep + g.raToken + kSep + std::to_string(g.raConsole);
+    s += kSep + g.raUser + kSep + g.raToken + kSep + std::to_string(g.raConsole) + kSep + std::to_string(g.lightgun);
     return s;
 }
 Game unpackGame(const std::string& s) {
@@ -98,6 +102,7 @@ Game unpackGame(const std::string& s) {
     g.core = f[0]; g.rom = f[1]; g.title = f[2]; g.systemDir = f[3]; g.saveDir = f[4]; g.stateDir = f[5];
     g.stickAsDpad = f[6] == "1"; g.resume = f[7] == "1"; g.runAhead = std::atoi(f[8].c_str()); g.rewind = f[9] == "1";
     if (f.size() >= 13) { g.raUser = f[10]; g.raToken = f[11]; g.raConsole = std::atoi(f[12].c_str()); }
+    if (f.size() >= 14) g.lightgun = f[13] == "1";
     return g;
 }
 
@@ -227,6 +232,16 @@ void setPad(int port, uint32_t buttons, const int16_t axes[4]) {
     for (int k = 0; k < 4; ++k) cl.sh->axes[port][k] = axes[k];
 }
 void setKeys(uint32_t buttons) { if (ensureShared()) cl.sh->keys = buttons; }
+void setPointer(bool down, int16_t x, int16_t y) {
+    if (!ensureShared()) return;
+    cl.sh->pointer = uint32_t(uint16_t(x)) | uint32_t(uint16_t(y)) << 16;
+    cl.sh->pointerDown = down ? 1u : 0u;
+}
+void setGun(int gun, int16_t x, int16_t y, uint32_t buttons) {
+    if (!ensureShared() || gun < 0 || gun > 1) return;
+    cl.sh->gunPos[gun] = uint32_t(uint16_t(x)) | uint32_t(uint16_t(y)) << 16;
+    cl.sh->gunBtn[gun] = buttons;
+}
 void setRunAhead(int frames) { if (ensureShared()) cl.sh->runAhead = frames; }
 void setRewind(bool on) { if (ensureShared()) cl.sh->rewind = on; }
 void setRewinding(bool held) { if (ensureShared()) cl.sh->rewinding = held; }
@@ -269,7 +284,7 @@ InfoOut info() {
         const uint32_t a = sh->infoSeq.load();
         if (a & 1) { std::this_thread::yield(); continue; }
         o.core.assign(sh->infoCore, strnlen(sh->infoCore, sizeof sh->infoCore));
-        o.fps = sh->infoFps; o.sampleRate = sh->infoRate; o.w = sh->infoW; o.h = sh->infoH; o.aspect = sh->infoAspect;
+        o.fps = sh->infoFps; o.sampleRate = sh->infoRate; o.w = sh->infoW; o.h = sh->infoH; o.aspect = sh->infoAspect; o.guns = sh->infoGuns;
         if (sh->infoSeq.load() == a) break;
     }
     return o;
@@ -283,7 +298,8 @@ bool open(std::string& error) {
     // a fresh start: no picture, no sound, nothing running
     sh->frameSeq = 0; sh->audioWritten = 0; sh->audioRead = 0; sh->running = 0; sh->discCount = 0; sh->discIndex = 0;
     sh->rewinding = 0; sh->paused = 0; sh->runAhead = cl.game.runAhead; sh->rewind = cl.game.rewind;
-    sh->infoSeq = 0; sh->infoCore[0] = 0; sh->infoFps = 0; sh->infoW = sh->infoH = 0;
+    sh->infoSeq = 0; sh->infoCore[0] = 0; sh->infoFps = 0; sh->infoW = sh->infoH = 0; sh->infoGuns = 0;
+    for (int gi = 0; gi < 2; ++gi) { sh->gunPos[gi] = 0; sh->gunBtn[gi] = kGunOff; }
     cl.audioRead = 0;
     { std::lock_guard m(cl.msgM); cl.openAnswer.clear(); }
     cl.dead = false; cl.stop = false; cl.reaped = false; cl.exitStatus = 0; cl.rumbleSeen = sh->rumbleSeq.load();
@@ -441,7 +457,7 @@ int hostMain() {
                 const Info i = info();
                 sh->infoSeq.fetch_add(1);
                 std::snprintf(sh->infoCore, sizeof sh->infoCore, "%s", i.core.c_str());
-                sh->infoFps = i.fps; sh->infoRate = i.sampleRate; sh->infoW = i.w; sh->infoH = i.h; sh->infoAspect = i.aspect;
+                sh->infoFps = i.fps; sh->infoRate = i.sampleRate; sh->infoW = i.w; sh->infoH = i.h; sh->infoAspect = i.aspect; sh->infoGuns = i.guns;
                 sh->infoSeq.fetch_add(1);
                 sh->running = 1;
             }
@@ -483,7 +499,7 @@ int hostMain() {
             // the controllers and switches in, the state and messages out
             sync = std::thread([&] {
                 int16_t ax[4][4]{};
-                uint32_t pads[4]{}, keys = 0;
+                uint32_t pads[4]{}, keys = 0, ptr = 0, ptrDown = 0, gunP[2]{}, gunB[2]{};
                 unsigned tick = 0;
                 int lastRunAhead = -1, lastRewind = -1, lastRewinding = -1, lastPaused = -1;
                 while (!stop.load()) {
@@ -494,6 +510,15 @@ int hostMain() {
                         if (changed) setPad(p, pads[p], ax[p][0] / 32767.0, ax[p][1] / 32767.0, ax[p][2] / 32767.0, ax[p][3] / 32767.0);
                     }
                     if (keys != sh->keys.load()) { keys = sh->keys.load(); setKeys(keys); }
+                    if (ptr != sh->pointer.load() || ptrDown != sh->pointerDown.load()) {
+                        ptr = sh->pointer.load(); ptrDown = sh->pointerDown.load();
+                        setPointer(ptrDown != 0, int16_t(ptr & 0xffff) / 32767.0, int16_t(ptr >> 16) / 32767.0);
+                    }
+                    for (int gi = 0; gi < 2; ++gi)
+                        if (gunP[gi] != sh->gunPos[gi].load() || gunB[gi] != sh->gunBtn[gi].load()) {
+                            gunP[gi] = sh->gunPos[gi].load(); gunB[gi] = sh->gunBtn[gi].load();
+                            setGun(gi, int16_t(gunP[gi] & 0xffff) / 32767.0, int16_t(gunP[gi] >> 16) / 32767.0, gunB[gi]);
+                        }
                     if (lastRunAhead != sh->runAhead.load()) setRunAhead(lastRunAhead = sh->runAhead.load());
                     if (lastRewind != sh->rewind.load()) setRewind((lastRewind = sh->rewind.load()) != 0);
                     if (lastRewinding != sh->rewinding.load()) setRewinding((lastRewinding = sh->rewinding.load()) != 0);
@@ -506,7 +531,7 @@ int hostMain() {
                         const Info i = info();
                         sh->infoSeq.fetch_add(1);
                         std::snprintf(sh->infoCore, sizeof sh->infoCore, "%s", i.core.c_str());
-                        sh->infoFps = i.fps; sh->infoRate = i.sampleRate; sh->infoW = i.w; sh->infoH = i.h; sh->infoAspect = i.aspect;
+                        sh->infoFps = i.fps; sh->infoRate = i.sampleRate; sh->infoW = i.w; sh->infoH = i.h; sh->infoAspect = i.aspect; sh->infoGuns = i.guns;
                         sh->infoSeq.fetch_add(1);
                         if (std::string t = takeMessage(); !t.empty()) reply(t);
                     }

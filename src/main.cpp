@@ -92,6 +92,7 @@ static bool probeVulkan(const QString& platform) {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     if (!platform.isEmpty()) env.insert("QT_QPA_PLATFORM", platform);
     env.insert("DISABLE_LSFGVK", "1");      // test the UI backend itself, not an optional frame-generation layer
+    env.insert("DISABLE_AFMF", "1"); env.remove("AFMF_ENABLE");
     env.insert("QT_MESSAGE_PATTERN", "UI probe: %{message}");   // (its lines in the log, apart from this process's)
     probe.setProcessEnvironment(env);
     probe.start(QCoreApplication::applicationFilePath(), {"--probe-ui"});
@@ -154,7 +155,7 @@ int main(int argc, char** argv) {
     QCoreApplication::setOrganizationName("VeyAmux");
     // VeyAmux Debug runs next to VeyAmux with its own settings (~/.config/VeyAmux/VeyAmux-Debug.conf) and data folder
     QCoreApplication::setApplicationName(veyamux::diag::kDebugBuild ? "VeyAmuxNvidiaTest-Debug" : "VeyAmuxNvidiaTest");
-    QCoreApplication::setApplicationVersion(veyamux::diag::buildVersion("2.2.2"));
+    QCoreApplication::setApplicationVersion(veyamux::diag::buildVersion("2.5.1"));
     {
         // the UI probe and the card watcher are helper processes: no log file of their own
         bool helper = false;
@@ -209,7 +210,7 @@ int main(int argc, char** argv) {
     bool vrrAtStart = false;
     {
         QSettings q;
-        vrrAtStart = q.value("enh/vrr", false).toBool() && q.value("enh/frameGenMode", 6).toInt() == 0;
+        vrrAtStart = q.value("enh/vrr", false).toBool() && veyamux::frameGenFromSetting(q.value("enh/frameGenMode", int(veyamux::FrameGenMode::NvidiaVfg)).toInt()) == veyamux::FrameGenMode::Off;
         if (qEnvironmentVariable("VEYAMUX_VSYNC") == "1" || vrrAtStart) qunsetenv("QSG_NO_VSYNC");
         else qputenv("QSG_NO_VSYNC", "1");
     }
@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
             env.insert("DISABLE_HDR_WSI", "1");
             env.insert("VEYAMUX_LSFG", "0");
             env.insert("DISABLE_LSFGVK", "1");
+            env.insert("VEYAMUX_AFMF", "0");    // (afmf-linux is untested in gamescope)
             // other common capture/overlay layers that wrap the swapchain (OBS can capture the gamescope window)
             for (const char* v : {"OBS_VKCAPTURE", "MANGOHUD", "ENABLE_VKBASALT", "VK_INSTANCE_LAYERS"}) env.remove(v);
             env.insert("DISABLE_MANGOHUD", "1");
@@ -302,11 +304,12 @@ int main(int argc, char** argv) {
     bool vulkanUi = choice != UiChoice::Software;
 
     // ---- Lossless Scaling (lsfg-vk layer): must be decided before the Vulkan instance exists ----
-    bool lsfgEnabled = false, lsfgCrashed = false;
+    bool lsfgEnabled = false, lsfgCrashed = false, afmfEnabled = false, afmfCrashed = false;
+    QString afmfBundled;   // the afmf-linux layer folder shipped with VeyAmux, when that one is used
     if (!probing) {
         QSettings q;
-        const int fgMode = q.value("enh/frameGenMode", 6).toInt();
-        const bool wantLs = fgMode >= 1 && fgMode <= 4 && qEnvironmentVariable("VEYAMUX_LSFG") != "0";
+        const auto fgMode = veyamux::frameGenFromSetting(q.value("enh/frameGenMode", int(veyamux::FrameGenMode::NvidiaVfg)).toInt());
+        const bool wantLs = (fgMode == veyamux::FrameGenMode::LsfgFixed || fgMode == veyamux::FrameGenMode::LsfgFixed3) && qEnvironmentVariable("VEYAMUX_LSFG") != "0";
         // Crash guard: if the previous start with lsfg-vk never reached the "running fine" mark, keep Lossless Scaling
         // off until the user presses "Try again" (otherwise a broken layer would make every start crash).
         if (q.value("lsfg/launching", false).toBool()) {
@@ -320,7 +323,7 @@ int main(int argc, char** argv) {
                 QFile::remove(lsfg::logPath());   // the log the menu shows must be this run's
                 const QScreen* scr = QGuiApplication::primaryScreen();
                 const int outH = scr ? int(scr->size().height() * scr->devicePixelRatio()) : 1080;
-                const int startMult = fgMode == 3 ? 3 : 2;
+                const int startMult = fgMode == veyamux::FrameGenMode::LsfgFixed3 ? 3 : 2;
                 lsfg::writeConfig(d, startMult, q.value("lsfg/performance", false).toBool(), lsfg::recommendedFlowScale(outH));
                 lsfgEnabled = true;
                 qInfo("Lossless Scaling: lsfg-vk enabled for this window (profile %s, config %s)", lsfg::kProfileName,
@@ -330,6 +333,26 @@ int main(int argc, char** argv) {
             }
         }
         lsfg::configureEnvironment(lsfgEnabled);
+        // afmf-linux (frame generation mode 8, test builds): the same, with its own crash guard
+        if (q.value("afmf/launching", false).toBool()) {
+            q.remove("afmf/launching");
+            q.setValue("afmf/disabledAfterCrash", true);
+        }
+        afmfCrashed = q.value("afmf/disabledAfterCrash", false).toBool();
+        if (fgMode == veyamux::FrameGenMode::Afmf && vulkanUi && !afmfCrashed && qEnvironmentVariable("VEYAMUX_AFMF") != "0") {
+            if (!lsfg::afmfLayer().isEmpty()) {
+                // an afmf-linux installed on the system: its own implicit layer, switched on for this process
+                afmfEnabled = true;
+                qInfo("AFMF: the installed afmf-linux, enabled for this window (%s)", qPrintable(lsfg::afmfLayer()));
+            } else if (const QString dir = findLayerDir(); !dir.isEmpty() && QFileInfo::exists(dir + "/afmf/afmf-linux.json")) {
+                // the one shipped with VeyAmux: an explicit layer, enabled by name on Qt's Vulkan instance below
+                afmfBundled = dir + "/afmf";
+                afmfEnabled = true;
+                qInfo("AFMF: afmf-linux shipped with VeyAmux, enabled for this window (%s)", qPrintable(afmfBundled));
+            }
+            if (afmfEnabled) { q.setValue("afmf/launching", true); q.sync(); }
+        }
+        lsfg::configureAfmf(afmfEnabled && afmfBundled.isEmpty());
         // Lossless Scaling: VSync on (the window is not shown yet, so Qt's swapchain picks this up). lsfg-vk's extra
         // frames come out evenly only when every present waits for the refresh; without it they arrive unevenly.
         // VEYAMUX_VSYNC=0 keeps it off anyway.
@@ -364,13 +387,29 @@ int main(int argc, char** argv) {
                 lowLatencyLayer = dir + "/libVkLayer_veyamux_low_latency.so";
             }
         }
+        if (!afmfBundled.isEmpty()) {
+            QStringList keep;
+            for (const QString& e : qEnvironmentVariable("VK_ADD_LAYER_PATH").split(':', Qt::SkipEmptyParts))
+                if (!e.endsWith("/veyamux/vklayer/afmf") && !e.endsWith("/vklayer/afmf")) keep << e;
+            keep.append(afmfBundled);
+            qputenv("VK_ADD_LAYER_PATH", keep.join(':').toLocal8Bit());
+        }
         vkInst = std::make_unique<QVulkanInstance>();
         // (the layer path must be set before Qt first asks the loader, which it caches)
-        if (!lowLatencyLayer.isEmpty()) {
-            if (vkInst->supportedLayers().contains(QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency")))
-                vkInst->setLayers({QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency")});
-            else
-                lowLatencyLayer.clear();
+        {
+            QByteArrayList layers;
+            if (!lowLatencyLayer.isEmpty()) {
+                if (vkInst->supportedLayers().contains(QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency")))
+                    layers << QByteArrayLiteral("VK_LAYER_VEYAMUX_low_latency");
+                else
+                    lowLatencyLayer.clear();
+            }
+            // afmf-linux after (closer to the driver than) VeyAmux's own layer
+            if (!afmfBundled.isEmpty()) {
+                if (vkInst->supportedLayers().contains(QByteArrayLiteral("VK_LAYER_AFMF"))) layers << QByteArrayLiteral("VK_LAYER_AFMF");
+                else qWarning("AFMF: the layer shipped with VeyAmux could not be loaded");
+            }
+            if (!layers.isEmpty()) vkInst->setLayers(layers);
         }
         vkInst->setApiVersion(QVersionNumber(1, 3));
         QByteArrayList exts;
@@ -475,12 +514,24 @@ int main(int argc, char** argv) {
     engine.rootContext()->setContextProperty("testPage", qEnvironmentVariable("VEYAMUX_TEST_PAGE"));
     // (VEYAMUX_TEST_MENU=<ms>: the menu opens then, with a game's controller layout shown - for screenshots)
     engine.rootContext()->setContextProperty("testMenu", qEnvironmentVariableIntValue("VEYAMUX_TEST_MENU"));
+    // (VEYAMUX_TEST_TAB=<n>[:<y>]: ... on that menu tab, scrolled to y, instead)
+    {
+        const QStringList tt = qEnvironmentVariable("VEYAMUX_TEST_TAB").split(':');
+        bool ok = false;
+        const int tab = tt.value(0).toInt(&ok);
+        engine.rootContext()->setContextProperty("testTab", ok ? tab : -1);
+        engine.rootContext()->setContextProperty("testScroll", tt.value(1).toInt());
+    }
     engine.rootContext()->setContextProperty("testMoonlight", qEnvironmentVariable("VEYAMUX_TEST_MOONLIGHT"));
     // the page to open on (System -> Start in), unless a capture card, a file or a dialog was asked for
     engine.rootContext()->setContextProperty("startPageNow", capturePath.isEmpty() && openFile.isEmpty() && grabPath.isEmpty()
                                                                  ? player.startPage() : QString());
     player.setVrrAtStart(vrrAtStart);
     player.setRunContext(vulkanUi, lsfgEnabled, lsfgCrashed);
+    {
+        const QString ld = findLayerDir();
+        player.setAfmfContext(afmfEnabled, afmfCrashed, !ld.isEmpty() && QFileInfo::exists(ld + "/afmf/afmf-linux.json") ? ld + "/afmf" : QString());
+    }
     // Test hook: the capture dialog's signal test with sample results (VEYAMUX_TEST_SIGNALTEST=1, for screenshots)
     if (qEnvironmentVariableIsSet("VEYAMUX_TEST_SIGNALTEST")) player.sampleSignalTest();
     // Test hook: the Full report written after a few seconds, its path on stdout (VEYAMUX_TEST_REPORT=1)
@@ -542,9 +593,9 @@ int main(int argc, char** argv) {
         QTimer::singleShot(5000, &app, [] { QSettings().remove("ui/gamescopeLaunching"); });
     if (gamescopeFailed)
         QTimer::singleShot(1500, &player, [&player] { player.noticeGamescopeFailed(); });
-    if (lsfgEnabled) {
-        // Running fine for a few seconds with lsfg-vk loaded: clear the crash guard.
-        QTimer::singleShot(8000, &app, [] { QSettings q; q.remove("lsfg/launching"); });
+    if (lsfgEnabled || afmfEnabled) {
+        // Running fine for a few seconds with lsfg-vk / afmf-linux loaded: clear the crash guard.
+        QTimer::singleShot(8000, &app, [] { QSettings q; q.remove("lsfg/launching"); q.remove("afmf/launching"); });
     }
 
     if (probing) {
@@ -711,6 +762,16 @@ int main(int argc, char** argv) {
         for (auto it = art.begin(); it != art.end(); ++it) it.value().save(ta + "/grid" + it.key() + ".png");
         return 0;
     }
+    // (VEYAMUX_TEST_APPMENU=add|remove: the application menu entry, then print whether VeyAmux is in the menu and quit)
+    if (const QString tm = qEnvironmentVariable("VEYAMUX_TEST_APPMENU"); !tm.isEmpty()) {
+        if (tm == "add") player.addToAppMenu(); else if (tm == "remove") player.removeFromAppMenu();
+        std::printf("inAppMenu=%d\n", player.inAppMenu() ? 1 : 0);
+        return 0;
+    }
+    // --install (VeyAmux-Installer.desktop, after it fetched the newest AppImage): VeyAmux puts itself in the application
+    // menu and in Steam (closing and starting Steam again), then carries on as usual
+    if (args.contains("--install"))
+        QTimer::singleShot(2000, &player, [&player] { player.addToAppMenu(); player.addToSteam(); });
     // (VEYAMUX_TEST_COVERS=1: fetch the box art at start)
     if (qEnvironmentVariableIsSet("VEYAMUX_TEST_COVERS")) QTimer::singleShot(2500, [&games] { games.downloadCovers(); });
     // --capture last: the card used last time (Steam / Game Mode shortcut)

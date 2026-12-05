@@ -324,7 +324,19 @@ QString PlayerBridge::saveReport(const QString& note) {
         int dropped = 0;
         bool droppedLast = false;
         static const QRegularExpression stamp(QStringLiteral(R"(^\d\d:\d\d:\d\d\.\d\d\d )"));
-        for (const QString& l : diag::recentLog(3000)) {
+        // the log file itself (the in-memory copy holds only the newest 3000 lines, which the timing lines fill)
+        QStringList source;
+        {
+            QFile lf(diag::logFile());
+            if (!diag::logFile().isEmpty() && lf.open(QIODevice::ReadOnly)) {
+                const qint64 n = std::min<qint64>(lf.size(), 16 * 1024 * 1024);
+                lf.seek(lf.size() - n);
+                source = QString::fromUtf8(lf.readAll()).split('\n');
+                if (n < lf.size() && !source.isEmpty()) source.removeFirst();
+            }
+            if (source.isEmpty()) source = diag::recentLog(3000);
+        }
+        for (const QString& l : std::as_const(source)) {
             const bool stamped = stamp.match(l).hasMatch();
             const bool noisy = stamped ? (l.contains(QLatin1String("] pace: ")) || l.contains(QLatin1String("] timing: ")) ||
                                           l.contains(QLatin1String("] LiveVulkan: ")))
@@ -333,7 +345,7 @@ QString PlayerBridge::saveReport(const QString& note) {
             if (noisy) { ++dropped; continue; }
             kept << l;
         }
-        if (kept.size() > 500) kept = kept.mid(kept.size() - 500);
+        if (kept.size() > 800) kept = kept.mid(kept.size() - 800);
         o << "\n## Log (newest " << kept.size() << " lines";
         if (dropped) o << ", " << dropped << " timing lines left out";
         o << ")\n\n<details><summary>log</summary>\n\n```\n" << kept.join('\n') << "\n```\n</details>\n";
@@ -443,8 +455,8 @@ void PlayerBridge::startBenchmark() {
     auto base = [](EnhanceSettings& e) {
         e.enabled = true; e.scale = 1.0f; e.upscaler = veyamux::Upscaler::Sgsr; e.fxaa = false; e.smaa = false;
         e.deflicker = false; e.denoise = veyamux::Denoise::Off; e.sharpen = 0; e.texture = e.clarity = e.dehaze = 0;
-        e.retroTv = false; e.pixelPerfect = false; e.hudLock = false;
-        if (e.frameGen == veyamux::FrameGenMode::FsrFree) e.frameGen = veyamux::FrameGenMode::Off;
+        e.retroTv = false; e.pixelPerfect = false; e.hudLock = false; e.fgInterp = 0; e.fgMult = 2; e.fgNeural = 0;
+        if (e.frameGen == veyamux::FrameGenMode::FsrFree || e.frameGen == veyamux::FrameGenMode::VeyAmux || e.frameGen == veyamux::FrameGenMode::NvidiaVfg) e.frameGen = veyamux::FrameGenMode::Off;
     };
     auto add = [&](const QString& section, const QString& name, std::function<void(EnhanceSettings&)> f, bool low = false, bool more = false) {
         bench_.steps.push_back({section, name, [base, f](EnhanceSettings& e) { base(e); if (f) f(e); }, low, more});
@@ -496,6 +508,15 @@ void PlayerBridge::startBenchmark() {
     if (!lsfgOn) {
         add(G, "FSR 3.1.6 frame generation", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::FsrFree; }, false, true);
         add(G, "FSR 3.1.6 frame generation + HUD lock", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::FsrFree; e.hudLock = true; }, false, true);
+        // the same frame generation with the other in-between frames: afmf-linux's interpolation, VeyAmux's own
+        add(G, "Frame generation: afmf-linux interpolation", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::FsrFree; e.fgInterp = 1; }, false, true);
+        add(G, "Frame generation: VeyAmux interpolation", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgMult = 2; }, false, true);
+        // (3x / 4x only where the display has the refresh rate for it: otherwise these run as 2x, as the fps shows)
+        add(G, "Frame generation: VeyAmux 3x", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgMult = 3; }, false, true);
+        add(G, "Frame generation: VeyAmux 4x", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgMult = 4; }, false, true);
+        add(G, "Frame generation: VeyAmux + MihawkGen", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgNeural = 1; }, false, true);
+        add(G, "Frame generation: MihawkGen alone", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgNeural = 2; }, false, true);
+        add(G, "Frame generation: MihawkGen alone 4x", [](EnhanceSettings& e) { e.frameGen = veyamux::FrameGenMode::VeyAmux; e.fgNeural = 2; e.fgMult = 4; }, false, true);
     } else {
         bench_.notes << L("FSR 3.1.6 frame generation left out: Lossless Scaling is on (it needs a restart to switch). Set frame generation to Off to include it.",
                           "FSR 3.1.6 frame generation udeladt: Lossless Scaling er slået til (skift kræver genstart). Sæt frame generation til Fra for at få den med.");
@@ -645,6 +666,7 @@ void PlayerBridge::benchTick() {
         r.counters = cs.join("; ");
     }
     r.gpu = g.frames ? g.total / g.frames : -1;
+    if (const auto fp = liveVk_->fgParts(); fp.n > 0) { r.fgFlow = fp.flow; r.fgMotion = fp.motion; r.fgInterp = fp.interp; }
     for (size_t k = 0; k < r.stages.size() && k < g.stage.size(); ++k) r.stages[k] = g.ran[k] ? g.stage[k] / g.ran[k] : -1;
     std::vector<double> shown = liveVk_->shownTimes(), iv;
     for (size_t i = 1; i < shown.size(); ++i)
@@ -717,14 +739,16 @@ void PlayerBridge::finishBenchmark() {
           << (liveVk_ && liveVk_->context() ? vulkanDriver(liveVk_->context()) : QString()) << "\n";
         for (const QString& n : bench_.notes) o << "# " << n << "\n";
         o << "section,step,source,fps,frame_ms,jitter_ms,p99_ms,delay_ms,screen_ms,gpu_ms,gpu_input,gpu_denoise,gpu_aa,gpu_upscale,gpu_finish,gpu_output,gpu_framegen,"
-             "gpu_frames,cpu_pct,rss_mb,threads,flag,counters\n";
+             "gpu_frames,cpu_pct,rss_mb,threads,flag,counters,fg_flow_ms,fg_motion_ms,fg_interp_ms\n";
         for (const auto& b : bench_.rows) {
             o << '"' << b.section << "\",\"" << b.name << "\",\"" << b.source << '"';
             for (double v : {b.fps, b.frameMs, b.jitter, b.p99, b.delay}) o << ',' << QString::number(v, 'f', 3);
             o << ',' << (b.screen < 0 ? QString() : QString::number(b.screen, 'f', 3)) << ',' << QString::number(b.gpu, 'f', 3);
             for (double v : b.stages) o << ',' << (v < 0 ? QString() : QString::number(v, 'f', 3));
             o << ',' << b.gpuFrames << ',' << QString::number(b.cpu, 'f', 1) << ',' << QString::number(b.rssMb, 'f', 0)
-              << ",\"" << b.threads << "\"," << b.flag << ",\"" << b.counters << "\"\n";
+              << ",\"" << b.threads << "\"," << b.flag << ",\"" << b.counters << '"';
+            for (double v : {b.fgFlow, b.fgMotion, b.fgInterp}) o << ',' << (v < 0 ? QString() : QString::number(v, 'f', 3));
+            o << "\n";
         }
         bench_.csv = path;
     }
@@ -799,6 +823,13 @@ QString PlayerBridge::benchTable() const {
         for (double v : b.stages) line += v < 0 ? QStringLiteral(" | –") : QStringLiteral(" | %1").arg(v, 0, 'f', 2);
         line += QStringLiteral(" | %1 | %2 | %3 |").arg(b.cpu, 0, 'f', 0).arg(b.threads, b.flag == "uneven" ? "⚠ uneven" : b.flag);
         r << line;
+    }
+    // frame generation's parts, per step
+    bool partsHead = false;
+    for (const auto& b : bench_.rows) {
+        if (b.fgInterp < 0) continue;
+        if (!partsHead) { r << "" << "Frame generation, GPU ms per generated frame by part (optical flow / dense motion / in-between frame):" << ""; partsHead = true; }
+        r << QStringLiteral("- %1: %2 / %3 / %4").arg(b.name).arg(b.fgFlow, 0, 'f', 2).arg(b.fgMotion, 0, 'f', 2).arg(b.fgInterp, 0, 'f', 2);
     }
     // how much of a frame the heaviest step uses
     double worst = 0, frame = 0;

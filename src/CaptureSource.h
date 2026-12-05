@@ -128,9 +128,12 @@ public:
     // "ps:<console id>": PlayStation Remote Play (RemotePlay.h)
     // a game streamed over the network: PlayStation Remote Play ("ps:"), Moonlight ("ml:"), GeForce NOW ("gfn:") or Xbox Cloud ("xc:")
     static bool isRemotePlay(const std::string& path) {
-        return path.rfind("ps:", 0) == 0 || path.rfind("ml:", 0) == 0 || path.rfind("gfn:", 0) == 0 || path.rfind("xc:", 0) == 0;
+        return path.rfind("ps:", 0) == 0 || path.rfind("ml:", 0) == 0 || path.rfind("gfn:", 0) == 0 || path.rfind("xc:", 0) == 0 ||
+               path.rfind("web:", 0) == 0;
     }
-    static bool isXcloud(const std::string& path) { return path.rfind("xc:", 0) == 0; }
+    // (and "web:<token>": a streaming service's page through the same tab bridge, PlayerBridgeWeb.cpp)
+    static bool isXcloud(const std::string& path) { return path.rfind("xc:", 0) == 0 || path.rfind("web:", 0) == 0; }
+    static bool isWeb(const std::string& path) { return path.rfind("web:", 0) == 0; }
     static bool isGfn(const std::string& path) { return path.rfind("gfn:", 0) == 0; }
     static bool isMoonlight(const std::string& path) { return path.rfind("ml:", 0) == 0; }
     // "retro:": a game in an emulator core (Libretro.h; the game is set with retro::setGame)

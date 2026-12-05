@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      include_unreleased:
+        description: Merge unreleased upstream main instead of the latest stable release
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [main]
     paths:
@@ -35,12 +41,64 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - name: Merge the upstream source locally
+      - name: Resolve the upstream revision
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCLUDE_UNRELEASED: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.include_unreleased == 'true' }}
+        run: |
+          if [[ "$INCLUDE_UNRELEASED" == true ]]; then
+            ref=refs/heads/main
+          else
+            # /releases/latest selects an official published, non-prerelease
+            # release rather than WIP commits or the debug/addon release tags.
+            tag=$(gh api repos/8BiTw0LF/VeyAmux/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+            [[ "$tag" =~ ^VeyAmux-V\.[0-9]+(\.[0-9]+)+$ ]]
+            ref="refs/tags/$tag"
+          fi
+          echo "Sync target: $ref" >> "$GITHUB_STEP_SUMMARY"
+          UPSTREAM_REF="$ref" bash scripts/sync-upstream.sh --resolve
+
+      - name: Restore the exact-pair review marker
+        uses: actions/cache/restore@v4
+        id: review_cache
+        with:
+          path: ${{ runner.temp }}/sync-review
+          key: ${{ steps.target.outputs.review_key }}
+
+      - name: Merge the resolved upstream source locally
         id: sync
-        run: bash scripts/sync-upstream.sh
+        env:
+          SYNC_BASE: ${{ steps.target.outputs.base }}
+          SYNC_INCOMING: ${{ steps.target.outputs.incoming }}
+          SYNC_EVENT: ${{ github.event_name }}
+          SYNC_REVIEW_DIR: ${{ runner.temp }}/sync-review
+        run: |
+          rc=0
+          bash scripts/sync-upstream.sh --merge-resolved || rc=$?
+          # Only the script's explicit review-required result may advance to
+          # the marker save step. Unexpected failures still stop immediately.
+          if [[ "$rc" == 2 ]] && grep -Fxq 'status=review-required' "$GITHUB_OUTPUT"; then
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Remember a newly discovered review-required pair
+        if: steps.sync.outputs.status == 'review-required' && steps.review_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sync-review
+          key: ${{ steps.target.outputs.review_key }}
+
+      - name: Stop for the first conflict or explicit retry
+        if: steps.sync.outputs.status == 'review-required'
+        run: |
+          echo '::error::Manual review required. See the job summary for the conflicting paths. Repeated scheduled checks of this exact commit pair will report pending review without another failure notification.'
+          exit 1
 
       - name: Select the release candidate
         id: candidate
+        if: steps.sync.outputs.status == 'updated' || steps.sync.outputs.status == 'unchanged'
         env:
           UPDATED: ${{ steps.sync.outputs.updated }}
           TAG: ${{ steps.sync.outputs.tag }}

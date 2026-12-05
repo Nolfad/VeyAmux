@@ -40,6 +40,7 @@ struct Host {
     std::string serverCert;    // PEM, from pairing: only this certificate is accepted over HTTPS
     int currentGame = 0;       // the app running on it (0: none)
     int maxLumaPixelsHevc = 0;
+    std::string mac;           // its network card's address (Wake-on-LAN), "" when Sunshine does not say
 };
 struct App {
     int id = 0;
@@ -49,6 +50,8 @@ struct App {
 
 // GET /serverinfo (HTTPS when paired, which also says whether the pairing still holds). Fills everything but serverCert.
 bool serverInfo(const std::string& address, Host& host, std::string& error);
+// Wake-on-LAN: the magic packet for host.mac, broadcast and to its address, on Moonlight's ports
+bool wakeOnLan(const Host& host, std::string& error);
 // A 4-digit PIN for pair().
 std::string randomPin();
 // Pairs with the host: waits (up to 2 minutes) for the PIN to be typed in Sunshine's web page (PIN tab). On success
@@ -57,6 +60,8 @@ bool pair(Host& host, const std::string& pin, std::string& error);
 bool apps(const Host& host, std::vector<App>& out, std::string& error);
 // Ends the app running on the host.
 bool quitApp(const Host& host, std::string& error);
+// The app's box art (PNG, as the host has it)
+bool appAsset(const Host& host, int appId, std::string& png, std::string& error);
 
 struct StreamConfig {
     Host host;

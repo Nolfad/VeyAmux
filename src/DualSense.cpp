@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -126,12 +127,14 @@ struct Haptics::Impl {
     std::deque<std::vector<int16_t>> queue;   // frames already resampled: 4 channels, 48 kHz
     bool quit = false;
     std::atomic<int> mode{0};                 // 0 finding the sound card, 1 sound, 2 rumble
+    bool forceRumble = false;
+    double gain = 1.0;
     std::thread worker;
     int16_t lastL = 0, lastR = 0;             // the previous input sample (for the interpolation)
     int rumbleL = 0, rumbleR = 0;             // the last rumble sent
 
     void run() {
-        const std::string sink = pulse::dualSenseHapticSink(3000);
+        const std::string sink = forceRumble ? std::string() : pulse::dualSenseHapticSink(3000);
         pa_simple* out = nullptr;
         if (!sink.empty()) {
             pa_sample_spec ss{PA_SAMPLE_S16LE, 48000, 4};
@@ -183,8 +186,10 @@ struct Haptics::Impl {
     }
 };
 
-Haptics::Haptics(std::function<void(int, int)> rumble) : p_(std::make_unique<Impl>()) {
+Haptics::Haptics(std::function<void(int, int)> rumble, bool asRumble, double gain) : p_(std::make_unique<Impl>()) {
     p_->rumble = std::move(rumble);
+    p_->forceRumble = asRumble;
+    p_->gain = std::clamp(gain, 0.0, 1.0);
     p_->worker = std::thread([p = p_.get()] { p->run(); });
 }
 
@@ -200,6 +205,7 @@ void Haptics::push(const uint8_t* buf, size_t size) {
     const size_t n = size / 4;
     std::vector<int16_t> in(n * 2);
     std::memcpy(in.data(), buf, n * 4);
+    if (p_->gain < 0.999) for (int16_t& v : in) v = int16_t(std::lround(v * p_->gain));
     const int mode = p_->mode;
     if (mode == 2) { p_->asRumble(in.data(), n); return; }
     if (mode == 0) return;   // still looking for the sound card (a moment at the start)

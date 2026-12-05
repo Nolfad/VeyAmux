@@ -30,6 +30,8 @@ bool on();   // games go to a child process
 void setGame(const Game& g);
 void setPad(int port, uint32_t buttons, const int16_t axes[4]);
 void setKeys(uint32_t buttons);
+void setPointer(bool down, int16_t x, int16_t y);
+void setGun(int gun, int16_t x, int16_t y, uint32_t buttons);
 void setRunAhead(int frames);
 void setRewind(bool on);
 void setRewinding(bool held);
@@ -41,7 +43,7 @@ void command(const std::string& cmd);   // "save 0", "load 0", "reset", "disc"
 int discCount();
 int discIndex();
 std::string takeMessage();
-struct InfoOut { std::string core; double fps = 0, sampleRate = 0; int w = 0, h = 0; float aspect = 0; };
+struct InfoOut { std::string core; double fps = 0, sampleRate = 0; int w = 0, h = 0; float aspect = 0; int guns = 0; };
 InfoOut info();
 
 bool open(std::string& error);

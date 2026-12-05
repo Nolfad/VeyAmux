@@ -84,6 +84,7 @@ void PlayerBridge::gfnStartCore() {
     }
     QDir().mkpath(dataDir());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove("AFMF_ENABLE"); env.insert("DISABLE_AFMF", "1");
     env.insert("OPENNOW_DATA_DIR", dataDir());
     gfnCore_->setProcessEnvironment(env);
     gfnCore_->setWorkingDirectory(dir);
@@ -320,6 +321,17 @@ void PlayerBridge::gfnLibraryPage(const QJsonObject& from) {
             }
         }
         qInfo("geforcenow: library: %d games%s", int(gfnGames_.size()), ok ? "" : " (a later page failed)");
+        // "Continue playing" asked for a game: started now that the library is here
+        if (!gfnResumeApp_.isEmpty()) {
+            const QString want = gfnResumeApp_;
+            gfnResumeApp_.clear();
+            for (int i = 0; i < gfnGameData_.size(); ++i)
+                if (gfnGameData_.at(i).value("id").toString() == want) {
+                    gfnSet("ready");
+                    QTimer::singleShot(0, this, [this, i] { gfnPlay(i); });
+                    return;
+                }
+        }
         gfnSet("ready", gfnGames_.isEmpty() ? L("Your GeForce NOW library is empty: add games on play.geforcenow.com",
                                                 "Dit GeForce NOW-bibliotek er tomt: tilføj spil på play.geforcenow.com") : QString());
     }, 60000);
@@ -346,6 +358,12 @@ void PlayerBridge::gfnPlay(int index) {
             return;
         }
         gfnScope_ = r.value("scope").toObject();
+        {
+            QString image;
+            for (const QJsonObject& g : std::as_const(gfnGameData_))
+                if (g.value("id").toString() == appId) image = g.value("boxArtUrl").toString().isEmpty() ? g.value("imageUrl").toString() : g.value("boxArtUrl").toString();
+            rememberRemote("gfn:" + appId, {{"service", "gfn"}, {"tab", 2}, {"appId", appId}, {"title", gfnTitle_}, {"sub", "GeForce NOW"}, {"image", image}});
+        }
         QScreen* scr = window_ ? window_->screen() : nullptr;
         QJsonObject p{{"appId", variantId}, {"catalogAppId", appId}, {"variantId", variantId}, {"scope", gfnScope_},
                       {"title", gfnTitle_}, {"store", variant.value("store").toString()},
@@ -356,7 +374,19 @@ void PlayerBridge::gfnPlay(int index) {
                       {"maxEntitledFps", 60},
                       {"screenDpi", scr ? scr->physicalDotsPerInch() : 96.0},
                       {"devicePixelRatio", scr ? scr->devicePixelRatio() : 1.0}};
+        if (gfnHdr()) {
+            // (the core asks for HDR only with HDR declared, H.265 and 10-bit; the game decides in the end)
+            QJsonObject caps = p.value("runtimeCapabilities").toObject();
+            caps.insert("nativeHdrSupported", true);
+            p.insert("runtimeCapabilities", caps);
+        }
         gfnPendingCreate_ = p;
+        const bool hdr = gfnHdr();
+        gfnRequest("settings.set", {{"key", "enableHdr"}, {"value", hdr}}, [](bool, const QJsonObject&, const QString&) {});
+        if (hdr) {
+            gfnRequest("settings.set", {{"key", "codec"}, {"value", "h265"}}, [](bool, const QJsonObject&, const QString&) {});
+            gfnRequest("settings.set", {{"key", "colorQuality"}, {"value", "10bit_420"}}, [](bool, const QJsonObject&, const QString&) {});
+        }
         gfnFindRunning({});   // a session already running on the account comes first (NVIDIA allows one)
     });
 }
@@ -562,7 +592,9 @@ void PlayerBridge::gfnPrepare() {
     if (gfnPollTimer_) gfnPollTimer_->stop();
     qInfo("geforcenow: the cloud PC is ready; preparing the stream");
     gfnSet("launching", L("Connecting to the cloud PC...", "Forbinder til cloud-pc'en..."));
-    gfnRequest("streamer.prepare", {{"session", gfnSession_}, {"runtimeCapabilities", QJsonDocument::fromJson(gfnCaps_.toUtf8()).object()}},
+    QJsonObject prepCaps = QJsonDocument::fromJson(gfnCaps_.toUtf8()).object();
+    if (gfnHdr()) prepCaps.insert("nativeHdrSupported", true);
+    gfnRequest("streamer.prepare", {{"session", gfnSession_}, {"runtimeCapabilities", prepCaps}},
                [this](bool ok, const QJsonObject& r, const QString& msg) {
         if (gfnSession_.isEmpty()) return;
         if (!ok || !r.value("context").isObject()) { gfnPrepared_.clear(); gfnEndSession(); gfnSet("ready", msg.isEmpty() ? L("The stream could not be prepared", "Streamen kunne ikke gøres klar") : msg); return; }

@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "VeyAmux Streaming",
+  "version": "1.0",
+  "description": "VeyAmux's bridge for streaming services: the tab's picture and sound to VeyAmux",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.netflix.com/*",
+        "https://www.primevideo.com/*",
+        "https://www.amazon.com/*",
+        "https://www.amazon.co.uk/*",
+        "https://www.amazon.de/*",
+        "https://www.disneyplus.com/*",
+        "https://play.hbomax.com/*",
+        "https://play.max.com/*"
+      ],
+      "js": ["config.js", "tabcast.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ]
+}

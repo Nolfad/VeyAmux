@@ -187,6 +187,7 @@ void LiveVulkan::submit(RawFrame& frame) {
 // render loop draw at once. VEYAMUX_QT_UPDATE=1: the old way, to compare.
 veyamux::GpuTimer::Sums LiveVulkan::gpuSums() const { return chain_ ? chain_->gpuSums() : veyamux::GpuTimer::Sums{}; }
 void LiveVulkan::resetGpuSums() { if (chain_) chain_->resetGpuSums(); }
+veyamux::FsrFrameGen::Parts LiveVulkan::fgParts() const { return chain_ ? chain_->fgParts() : veyamux::FsrFrameGen::Parts{}; }
 
 void LiveVulkan::requestFrame() {
     if (!win_) return;
@@ -272,8 +273,15 @@ void LiveVulkan::onBeforeRendering() {
     }
     if (!fresh) {
         // FSR frame generation: the generated frame is on screen; the real one follows half a frame later
-        if (chain_->fgShowRealPending() && std::chrono::steady_clock::now() >= realDue_ - std::chrono::microseconds(1500)) {
-            showPendingReal();
+        if (chain_->fgShowRealPending()) {
+            if (Clock::now() >= realDue_ - std::chrono::microseconds(1500) &&
+                    showPendingReal() && chain_->fgShowRealPending()) {
+                // 3x / 4x: this was another generated frame; the real one is still pending.
+                realDue_ += std::chrono::microseconds(fgStepUs_);
+            }
+            // Always re-arm while a frame is pending, including an early timer or a
+            // missing Qt command list; otherwise 3x/4x can stall before the real frame.
+            if (chain_->fgShowRealPending()) scheduleRealUpdate();
         }
         return;
     }
@@ -328,6 +336,10 @@ void LiveVulkan::onBeforeRendering() {
         // one follows it. Anchor the budget to the input's arrival, before Qt's
         // render callback, so an already delayed pair cannot start a fresh budget.
         in.generatedDue = arrival + std::chrono::microseconds(int(std::clamp(frameMs * 500.0, 3000.0, 30000.0)));
+    }
+    {   // 3x / 4x only when the display can show them all: 60 fps x 3 needs 180 Hz
+        const double hz = (win_->screen() && win_->screen()->refreshRate() > 20.0) ? win_->screen()->refreshRate() : 60.0;
+        chain_->setFgMultLimit(std::clamp(int(hz * frameMs / 1000.0 + 0.2), 2, 4));
     }
     s.fitW = fitW_.load(); s.fitH = fitH_.load();   // the window's pixel size for the picture (VideoItem)
     bool ok = cb && *cb && chain_->recordLive(*cb, win_->graphicsStateInfo().currentFrameSlot, in, s, err, float(frameMs));
@@ -389,8 +401,11 @@ void LiveVulkan::onBeforeRendering() {
     publish(realHandle, int(real.width), int(real.height), recreated, isNew);
     if (s.nvidiaFg()) noteNvidiaPublication(nvidiaEpoch, chain_->fgShowRealPending(), lastMs_.load());
     if (chain_->fgShowRealPending()) {
-        // show the real frame half a capture interval after the generated one
-        const int halfUs = int(std::clamp(frameMs * 500.0, 3000.0, 30000.0));
+        // show the real frame half a capture interval after the generated one (3x / 4x: the in-between frames and then
+        // the real one a third / quarter apart)
+        const int n = chain_->fgFramesPerReal();
+        const int halfUs = int(std::clamp(frameMs * 1000.0 / n, 3000.0, 30000.0));
+        fgStepUs_ = halfUs;
         realDue_ = tEnd + std::chrono::microseconds(halfUs);
         if (s.nvidiaFg() && arrival != Clock::time_point{}) {
             // A slow generation or late Qt callback can consume much of a source

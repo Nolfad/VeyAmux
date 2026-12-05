@@ -1,6 +1,6 @@
 import QtQuick
 
-// Frame generation: Off (optionally VRR pacing) / Lossless Scaling (Fixed 2x = default, Fixed 3x) / AMD FSR 3.1.6 2x (free).
+// Frame generation: Off (optionally VRR pacing) / Lossless Scaling (Fixed 2x, Fixed 3x) / VeyAmux's own 2x-4x (free, the default since 2.5).
 Column {
     id: root
     property var tr: function (k) { return k }
@@ -108,15 +108,27 @@ Column {
         text: player.fgOverRefresh
     }
 
-    // AMD FSR 3.1.6 frame generation inside VeyAmux (free, open source); can be chosen next to Lossless Scaling
-    Text { font.family: Theme.font; text: "AMD FSR 3.1.6"; color: Theme.label; font.pixelSize: 16; font.weight: Font.Medium; topPadding: 4 }
-    Option { mode: 5; title: tr("fsrFg"); detail: tr("fsrFgHint") }
-    SubToggle {   // still HUD pixels (text, map, gauges) come from the real frame in generated frames
-        visible: player.frameGenMode === 5
+    // VeyAmux's own frame generation (free, the default since 2.5): its own motion and in-between frames, 2x to 4x
+    Text { font.family: Theme.font; text: "VeyAmux"; color: Theme.label; font.pixelSize: 16; font.weight: Font.Medium; topPadding: 4 }
+    Option { mode: 7; title: tr("vxFg"); detail: tr("vxFgHint") }
+    Column {
+        visible: player.frameGenMode === 7
+        x: 34; width: root.width - 34; spacing: 4
+        Text { font.family: Theme.font; text: tr("fgMult"); color: Theme.text; font.pixelSize: 16; font.weight: Font.Medium }
+        Segmented { width: parent.width; model: ["2×", "3×", "4×"]; current: player.fgMult - 2; onPicked: (i) => player.fgMult = i + 2 }
+        Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; text: tr("fgMultHint"); color: Theme.muted; font.pixelSize: 15 }
+        // MihawkGen's network beside VeyAmux's own (the default since 2.5.1), or VeyAmux / MihawkGen alone
+        Text { font.family: Theme.font; text: tr("fgNeural"); color: Theme.text; font.pixelSize: 16; font.weight: Font.Medium; topPadding: 6 }
+        Segmented { width: parent.width; model: ["VeyAmux", "VeyAmux + MihawkGen", "MihawkGen"]; current: player.fgNeural; onPicked: (i) => player.fgNeural = i }
+        Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; text: tr("fgNeuralHint"); color: Theme.muted; font.pixelSize: 15 }
+    }
+    SubToggle {
+        visible: player.frameGenMode === 7
         title: tr("hudLock"); detail: tr("hudLockHint")
         checked: player.hudLock; onToggled: (v) => player.hudLock = v
     }
 
+    Text { font.family: Theme.font; text: "NVIDIA"; color: Theme.label; font.pixelSize: 16; font.weight: Font.Medium; topPadding: 4 }
     Option { mode: 6; title: "NVIDIA VFG 2× 👑"; detail: tr("nvidiaVfgHint") }
     Text {
         visible: player.frameGenMode === 6
@@ -159,8 +171,29 @@ Column {
         text: tr("restartNow"); onClicked: player.restartApp()
     }
 
+    // afmf-linux (test builds): an AFMF-like Vulkan layer the user installed himself; set up when VeyAmux starts
+    readonly property string af: player.afmfState
+    Text { visible: player.debugBuild; font.family: Theme.font; text: "AFMF (afmf-linux)"; color: Theme.label; font.pixelSize: 16; font.weight: Font.Medium; topPadding: 4 }
+    Option { visible: player.debugBuild; mode: 8; usable: root.af !== "noLayer" && root.af !== "noVulkanUi" && root.af !== "crashed"
+             title: tr("afmf"); detail: tr("afmfHint") }
+    Column {
+        visible: player.debugBuild && (player.frameGenMode === 8 || root.af === "noLayer" || root.af === "crashed")
+        x: 34; width: root.width - 34; spacing: 6
+        Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15; font.pixelSize: 15
+            color: root.af === "active" ? Theme.ok : (root.af === "ready" || root.af === "restart" ? Theme.text : Theme.warn)
+            text: root.af === "active" ? tr("afmfActive").replace("%1", player.afmfLayer)
+                : root.af === "restart" ? tr("afmfRestart")
+                : root.af === "noLayer" ? tr("afmfNoLayer")
+                : root.af === "noVulkanUi" ? tr("lsNoVulkan")
+                : root.af === "crashed" ? tr("afmfCrashed") : "" }
+        Row { spacing: 8
+            LinkButton { visible: root.af === "restart"; text: tr("restartNow"); onClicked: player.restartApp() }
+            LinkButton { visible: root.af === "crashed"; text: tr("tryAgain"); onClicked: player.retryAfmf() }
+            LinkButton { visible: root.af === "noLayer"; text: tr("checkAgain"); onClicked: player.refreshAfmf() } }
+    }
+
     Text { font.family: Theme.font;
-        visible: player.fgPaused && (player.frameGenMode === 5 || player.frameGenMode === 6)   // lsfg-vk cannot pause (a notice says so)
+        visible: player.fgPaused && [5, 6, 7].indexOf(player.frameGenMode) >= 0   // lsfg-vk / afmf-linux cannot pause
         width: root.width; wrapMode: Text.Wrap; lineHeight: 1.15; font.pixelSize: 15; color: Theme.accent3
         text: tr("fgPaused")
     }

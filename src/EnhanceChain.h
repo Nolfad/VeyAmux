@@ -24,7 +24,18 @@ namespace veyamux {
 // VeyAmux's window after VeyAmux has shown its frame, so the chain itself does nothing for them. Values 1 and 4 were
 // in-app frame generation (AMD FSR 3.1, later RIFE) and are read as LsfgFixed.
 // Lossless Scaling 2x / 3x (lsfg-vk), or AMD FSR 3.1 frame generation inside VeyAmux (free, live capture only)
-enum class FrameGenMode { Off = 0, LsfgFixed = 2, LsfgFixed3 = 3, FsrFree = 5, NvidiaVfg = 6 };
+// Keep the persisted identifiers of this fork: NVIDIA VFG was already 6 before
+// upstream introduced AFMF. VeyAmux interpolation retains upstream's 7; AFMF uses 8.
+// Afmf: the afmf-linux Vulkan layer (an open-source AFMF-like frame generation, installed by the user; test builds)
+enum class FrameGenMode { Off = 0, LsfgFixed = 2, LsfgFixed3 = 3, FsrFree = 5, NvidiaVfg = 6, VeyAmux = 7, Afmf = 8 };
+// Read UI/persisted modes, never run a different technology for an old NVIDIA setting.
+// FsrFree stays available internally as a benchmark reference.
+inline constexpr FrameGenMode frameGenFromSetting(int v) {
+    if (v == 1 || v == 4) return FrameGenMode::LsfgFixed;
+    if (v == 5) return FrameGenMode::VeyAmux;
+    return v >= 0 && v <= int(FrameGenMode::Afmf) ? FrameGenMode(v) : FrameGenMode::Off;
+}
+
 // Denoisers (run first, on the source-size linear image, before FXAA/upscaling/sharpening).
 enum class Denoise { Off = 0, Spatial = 1, Temporal = 2, Both = 3 };
 // Upscaling method used when scale > 1. AmdFsr3 falls back to SGSR if FidelityFX cannot run.
@@ -67,6 +78,11 @@ struct EnhanceSettings {
     float contrast = 1.0f;
     float saturation = 1.0f;
     FrameGenMode frameGen = FrameGenMode::Off;
+    // The in-between frames of FSR frame generation (FsrFrameGen::Interp): 0 FSR 3.1.6, 1 afmf-linux's interpolation,
+    // 2 VeyAmux's own (VeyAmux Debug; the benchmark measures each)
+    int fgInterp = 0;
+    int fgMult = 2;
+    int fgNeural = 1;   // VeyAmux's own: 0 alone, 1 with MihawkGen's network beside it, 2 MihawkGen's network alone (default 1 since 2.5.1)   // frames shown per real one with VeyAmux's own interpolation: 2, 3, 4 (test builds)
     // "Retro TV": CRT-Geom (curved CRT, scanlines, aperture grille) as the last picture stage, at the output size.
     // Like frame generation it does not depend on the "Enhance" switch. retroLines: simulated lines (0 = the source's).
     bool retroTv = false;
@@ -82,7 +98,10 @@ struct EnhanceSettings {
     bool lsfgFg() const { return frameGen == FrameGenMode::LsfgFixed || frameGen == FrameGenMode::LsfgFixed3; }
     bool fgPaused = false;    // ~120 Hz capture: no generated frames
     bool nvidiaFg() const { return frameGen == FrameGenMode::NvidiaVfg && !fgPaused; }
-    bool fsrFg() const { return frameGen == FrameGenMode::FsrFree && !fgPaused; }
+    // frame generation inside VeyAmux (FSR 3.1.6's, or VeyAmux's own: the same path, another interpolation)
+    bool fsrFg() const { return (frameGen == FrameGenMode::FsrFree || frameGen == FrameGenMode::VeyAmux) && !fgPaused; }
+    // frames shown per real one by it (VeyAmux's own: 2-4)
+    int inAppMult() const { return frameGen == FrameGenMode::VeyAmux ? fgMult : 2; }
 
     bool isIdentity() const {
         return !retroTv && !pixelPerfect && (!enabled || (scale <= 1.001f && !fxaa && !deflicker && upscaler != Upscaler::AmdFsr3 && upscaler != Upscaler::AmdFsr4 &&
@@ -124,14 +143,21 @@ public:
     const ImageRes& liveDisplay() const { return fgActive_ ? disp_ : out8_; }
     void resetFgHistory() { fgReset_ = true; }
     bool fgShowRealPending() const { return fgActive_ && fgRealPending_; }
-    void recordShowReal(VkCommandBuffer cb);
+    // frames shown per real one now (2 = one generated; 3, 4 with VeyAmux's own); the caller spaces them evenly and
+    // calls recordShowReal() for each after the first, the last being the real frame
+    int fgFramesPerReal() const { return fgActive_ ? 2 + fgExtraN_ : 2; }
+    // at most this many frames per real one (the display's refresh over the source's frame rate)
+    void setFgMultLimit(int n) { fgMultLimit_ = n; }
+    void recordShowReal(VkCommandBuffer cb);   // (3x / 4x: the next in-between frame, then the real one)
     const std::string& fgError() const { return fgError_; }
     NvidiaVfg::Stats nvidiaModelStats() const { return nvidiaVfg_ ? nvidiaVfg_->stats() : NvidiaVfg::Stats{}; }
     // Measured GPU time (Vulkan timestamps), smoothed: total and per stage; -1 when not available.
     float gpuMs() const { return timer_.totalMs(); }
     std::array<float, GpuTimer::kStages> gpuStageMs() const { return timer_.stageMs(); }
     GpuTimer::Sums gpuSums() const { return timer_.sums(); }
-    void resetGpuSums() { timer_.resetSums(); counters_.reset(); }
+    void resetGpuSums() { timer_.resetSums(); counters_.reset(); if (fg_) fg_->resetPartSums(); }
+    // frame generation's parts (optical flow, motion, interpolation), ms per frame since resetGpuSums()
+    FsrFrameGen::Parts fgParts() const { return fg_ ? fg_->partSums() : FsrFrameGen::Parts{}; }
     // VeyAmux Debug: hardware counters (VK_KHR_performance_query)
     bool countersAvailable() const { return counters_.available(); }
     bool setCountersEnabled(bool on) { return counters_.setEnabled(on); }
@@ -252,12 +278,17 @@ private:
     BufferRes nisStaging_;
     bool recordNis(const ImageRes& src, int w, int h, int ow, int oh);
     ImageRes fgOut_, disp_;
+    ImageRes fgExtra_[2];   // 3x / 4x: the later in-between frames
+    int fgNeural_ = 1;
+    int fgExtraN_ = 0, fgNextExtra_ = 0, fgMult_ = 2, fgMultLimit_ = 4;
     // HUD lock (LxHudUpdate / LxHudCompose): per-pixel state, the previous real frame (ping-pong), the composed frame
     ImageRes hudState_, hudPrev_[2], hudOut_;
     int hudCur_ = 0;
     bool hudLock_ = false, hudReset_ = true;
+    int fgInterp_ = 0;
     bool fgActive_ = false, fgRealPending_ = false, fgReset_ = true;
     std::string fgError_;
+    const ImageRes& hudFor(const ImageRes& gen);
     bool recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady_clock::time_point generatedDue);
     void copyToDisplay(VkCommandBuffer cb, const ImageRes& src);
     // denoisers

@@ -31,8 +31,8 @@ QString chromePath() {
 
 InstallResult install(const std::function<void(int)>& progress) {
     InstallResult r;
+    QDir().mkpath(baseDir());   // (first: the temporary folder below cannot be made in a folder that is not there yet)
     QTemporaryDir tmp(baseDir() + "/.download-XXXXXX");   // on the same disk as the target (the browser is large)
-    QDir().mkpath(baseDir());
     if (!tmp.isValid()) { r.message = "Cannot create a temporary folder"; return r; }
     const QString archive = tmp.filePath("chromium.tar.xz");
     QString error;

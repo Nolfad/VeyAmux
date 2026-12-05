@@ -89,6 +89,8 @@ void GamepadInput::addPad(const QString& path, bool test) {
         const bool keysOk = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0;
         ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
         p->name = QString::fromUtf8(name).trimmed();
+        input_id id{};
+        if (ioctl(fd, EVIOCGID, &id) == 0) p->labelXY = id.vendor != 0x054c && id.vendor != 0x057e;   // (not Sony, not Nintendo)
         // a PlayStation controller's touchpad is its own device; its click is the touchpad button (Remote Play)
         p->touchpad = keysOk && !testBit(keys, BTN_SOUTH) && testBit(keys, BTN_LEFT) && p->name.contains("Touchpad", Qt::CaseInsensitive)
                       && (p->name.contains("DualSense", Qt::CaseInsensitive) || p->name.contains("Wireless Controller", Qt::CaseInsensitive));
@@ -149,14 +151,16 @@ void GamepadInput::readPad(Pad& p) {
             }
             if (e.type == EV_KEY) {
                 if (e.value == 2) continue;   // kernel auto-repeat: VeyAmux repeats itself
+                int code = e.code;
+                if (p.labelXY && (code == BTN_NORTH || code == BTN_WEST)) code = code == BTN_NORTH ? BTN_WEST : BTN_NORTH;
                 // a DualSense / DualShock 4 also reports L2 / R2 as a button at the lightest touch: with the axis there,
                 // the button would turn every half press into a full one (throttle and brake in racing games)
-                if ((e.code == BTN_TL2 && p.analogTrig[0]) || (e.code == BTN_TR2 && p.analogTrig[1])) continue;
-                psKey(e.code, e.value != 0);   // (the Steam Input copy sends the same state: harmless here)
-                const bool dup = duplicate(p, e.code, e.value != 0);
-                padKey(p, e.code, e.value != 0, dup);
+                if ((code == BTN_TL2 && p.analogTrig[0]) || (code == BTN_TR2 && p.analogTrig[1])) continue;
+                psKey(code, e.value != 0);   // (the Steam Input copy sends the same state: harmless here)
+                const bool dup = duplicate(p, code, e.value != 0);
+                padKey(p, code, e.value != 0, dup);
                 if (dup) continue;
-                onKey(e.code, e.value != 0);
+                onKey(code, e.value != 0);
             } else if (e.type == EV_ABS) {
                 if (e.code == ABS_HAT0X || e.code == ABS_HAT0Y) {
                     {   // Remote Play: the D-pad as buttons
@@ -272,7 +276,8 @@ void GamepadInput::onKey(int code, bool down) {
     case BTN_TL2: trigBtn_[0] = down; emitAnalog(); return;
     case BTN_TR2: trigBtn_[1] = down; emitAnalog(); return;
     case BTN_THUMBL: thumbL_ = down; emitAnalog(); return;
-    case BTN_NORTH: if (down && !wantGrab_) emit freeButton("y"); return;
+    case BTN_NORTH: if (down) { if (wantGrab_) emit button("y"); else emit freeButton("y"); } return;
+    case BTN_WEST: if (down && wantGrab_) emit button("x"); return;   // (X: the on-screen keyboard)
     default: return;
     }
     if (select_ && start_ && !comboFired_) { comboFired_ = true; emit menuCombo(); }
@@ -416,6 +421,7 @@ void GamepadInput::setDir(const QString& dir, bool down) {
 void GamepadInput::setGrabbed(bool g) {
     if (g == wantGrab_) return;
     wantGrab_ = g;
+    qInfo("Controller: %s", g ? "the menu has it" : "the game / stream has it");
     if (!g) { heldDir_.clear(); repeat_.stop(); }
     if (g) emit analog(0, 0, 0, 0, 0, 0, false);   // the demo stops swimming while the menu is open
     if (g) emit padState(0, 0, 0, 0, 0, 0, 0);       // and Remote Play gets an idle controller

@@ -166,7 +166,7 @@ QProcessEnvironment cleanEnvironment() {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     for (const QString& k : env.keys()) {
         if (k.startsWith("QT_") || k.startsWith("QSG_") || k.startsWith("QML") || k.startsWith("VEYAMUX_") ||
-            k.startsWith("LSFGVK_") || k == "DISABLE_LSFGVK" || k == "LIBVA_DRIVERS_PATH" || k == "APPIMAGE" ||
+            k.startsWith("LSFGVK_") || k == "DISABLE_LSFGVK" || k == "AFMF_ENABLE" || k == "DISABLE_AFMF" || k == "LIBVA_DRIVERS_PATH" || k == "APPIMAGE" ||
             k == "APPDIR" || k == "ARGV0" || k == "OWD" || k == "LD_LIBRARY_PATH" || k == "LD_PRELOAD" ||
             k == "GST_PLUGIN_SYSTEM_PATH" || k == "GDK_PIXBUF_MODULE_FILE")
             env.remove(k);
@@ -283,10 +283,10 @@ void wordmark(QPainter& p, const QRectF& r, int px, Qt::Alignment align, const Q
 void features(QPainter& p, const QRectF& r) {
     struct Line { QString big, small; };
     const Line lines[] = {
-        {"Lossless Scaling", "or free FSR 3.1 frame generation"},
-        {"PlayStation Remote Play", "PS5 · PS4"},
-        {"Jellyfin · Plex", "films and series, subtitles"},
-        {"Retro games", "26 consoles, run-ahead"},
+        {"Frame generation", "VeyAmux 2× to 4× or Lossless Scaling"},
+        {"Remote Play", "PlayStation · Xbox Cloud · GeForce NOW · PC"},
+        {"Media", "Jellyfin · Plex · streaming services"},
+        {"Retro games", "30 consoles, RetroAchievements"},
     };
     // headline: 30 -> 60 FPS
     QFont head = artFontAt(92, QFont::Black, 96);
@@ -351,7 +351,7 @@ QMap<QString, QImage> artwork() {
         p.setFont(artFontAt(21, QFont::DemiBold, 104));
         p.setPen(QColor(255, 226, 212, 150));
         p.drawText(QRectF(40, 760, 520, 90), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
-                   QStringLiteral("Upscaling · frame generation · 30 → 60 fps\nJellyfin · Plex · 26 retro consoles"));
+                   QStringLiteral("Upscaling · frame generation · 30 → 60 fps\nPlayStation · Xbox Cloud · GeForce NOW · PC\nJellyfin · Plex · streaming · 30 retro consoles"));
         out.insert("p", img);
     }
     {   // wide cover 920x430

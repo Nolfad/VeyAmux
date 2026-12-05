@@ -6,14 +6,20 @@ Item {
     id: dlg
     property var tr: function (k) { return k }
     property string selId: ""          // the console row that is open
+    // handhelds and small windows: the window is enlarged to fill the screen (everything in it grows alike)
+    property bool big: false
+    readonly property real k: big ? Math.max(1, Math.min((width - 24) / 680, (height - 24) / 720)) : 1
     signal closed()
     visible: false
 
     // 0: PlayStation, 1: a PC through Moonlight (the last one used comes back)
     property int tab: 0
-    function openDialog(which) {
+    // (quiet: "Continue playing" starts the service itself; the tab only shows how it goes)
+    function scrollTo(frac) { flick.contentY = Math.max(0, (flick.contentHeight - flick.height) * frac) }   // (test hooks)
+    function openDialog(which, quiet) {
         if (which !== undefined) tab = which
         player.psStartSearch(); loginOpen = !player.psHasAccount; visible = true
+        if (quiet) return
         if (tab === 1) player.mlRefresh()
         if (tab === 2) player.gfnOpen()
         if (tab === 3) player.xcOpen()
@@ -51,8 +57,8 @@ Item {
 
     Rectangle { anchors.fill: parent; color: "#cc000000"; MouseArea { anchors.fill: parent; onClicked: dlg.close() } }
 
-    component Section: Text { font.family: Theme.font; color: Theme.label; font.pixelSize: 13; font.weight: Font.Medium }
-    component Hint: Text { font.family: Theme.font; color: Theme.muted; font.pixelSize: 13; width: parent ? parent.width : 100; wrapMode: Text.Wrap; lineHeight: 1.15 }
+    component Section: Text { font.family: Theme.font; color: Theme.label; font.pixelSize: 14; font.weight: Font.Medium }
+    component Hint: Text { font.family: Theme.font; color: Theme.muted; font.pixelSize: 14; width: parent ? parent.width : 100; wrapMode: Text.Wrap; lineHeight: 1.15 }
     component Btn: Rectangle {
         id: b
         property string text
@@ -89,11 +95,14 @@ Item {
     Rectangle {
         id: card
         anchors.centerIn: parent
-        width: Math.min(680, parent.width - 40); height: Math.min(720, parent.height - 40)
+        scale: dlg.k
+        width: dlg.big ? Math.min(900, (parent.width - 24) / dlg.k) : Math.min(680, parent.width - 40)
+        height: dlg.big ? (parent.height - 24) / dlg.k : Math.min(720, parent.height - 40)
         radius: 16 * Theme.round; color: Theme.surfaceDeep; border.color: Theme.border
         MouseArea { anchors.fill: parent }   // swallow clicks
 
         Flickable {
+            id: flick
             anchors { left: parent.left; right: parent.right; top: parent.top; bottom: bottomRow.top; margins: 22; bottomMargin: 12 }
             contentHeight: col.height; clip: true
             Column {
@@ -116,11 +125,18 @@ Item {
                     Row {
                         visible: parent.st === "ready"
                         spacing: 8
-                        Btn { text: tr("xcPlay"); primary: true; onClicked: player.xcPlay() }
-                        Btn { text: tr("xcSignIn"); onClicked: player.xcSignIn() }
+                        Btn { text: tr("xcPlay"); primary: true; onClicked: player.xcStart() }
                     }
                     Hint { visible: parent.st === "ready"; text: tr("xcSignInHint") }
                     Hint { visible: parent.st === "signIn"; text: tr("xcSigningIn"); color: Theme.accent }
+                    Item {
+                        visible: parent.st === "ready"
+                        width: parent.width; height: 36
+                        Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                            text: tr("xcMic"); color: Theme.text; font.pixelSize: 14 }
+                        ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                            checked: player.xcMic; onToggled: (v) => player.xcMic = v }
+                    }
                     Hint { text: tr("xcNote") }
                 }
 
@@ -171,6 +187,15 @@ Item {
                             Btn { text: tr("gfnSignOut"); danger: true; onClicked: player.gfnSignOut() }
                         }
                     }
+                    // HDR: asked for from GeForce NOW (H.265, 10-bit) when the game has it
+                    Item {
+                        visible: parent.st === "ready"
+                        width: parent.width; height: 36
+                        Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                            text: tr("gfnHdr"); color: Theme.text; font.pixelSize: 14 }
+                        ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                            checked: player.gfnHdr; onToggled: (v) => player.gfnHdr = v }
+                    }
                     Flow {
                         visible: parent.st === "ready"
                         width: parent.width; spacing: 10
@@ -186,7 +211,7 @@ Item {
                                 Image { id: gimg; x: 6; y: 6; width: parent.width - 12; height: 164; fillMode: Image.PreserveAspectCrop
                                     source: gcard.modelData.image; asynchronous: true; clip: true }
                                 Text { anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 8 }
-                                    font.family: Theme.font; text: gcard.modelData.title; color: Theme.text; font.pixelSize: 12; elide: Text.ElideRight }
+                                    font.family: Theme.font; text: gcard.modelData.title; color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight }
                                 MouseArea { id: gma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                     onClicked: player.gfnPlay(gcard.index) }
                                 // (the controller's A on a focused card)
@@ -234,6 +259,8 @@ Item {
                                     Row {
                                         anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                                         spacing: 8
+                                        Btn { visible: !pc.modelData.online && !!pc.modelData.canWake; text: tr("mlWake"); primary: true; enabled: !dlg.busy
+                                            onClicked: player.mlWake(pc.modelData.id) }
                                         Btn { visible: pc.modelData.currentGame > 0 && pc.modelData.paired; text: tr("mlQuit"); enabled: !dlg.busy
                                             onClicked: player.mlQuitApp(pc.modelData.id) }
                                         Btn { visible: !pc.modelData.paired; text: tr("mlPair"); primary: true; enabled: !dlg.busy && pc.modelData.online
@@ -320,6 +347,18 @@ Item {
                         Btn { visible: player.psHasAccount; text: tr("cancel"); onClicked: dlg.loginOpen = false }
                     }
                 }
+                // over the internet (PSN connects the two networks); a sign-in from before 2.4 has no token for it
+                Item {
+                    visible: player.psHasAccount && !dlg.loginOpen
+                    width: col.width; height: 36
+                    Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                        text: tr("psInternet"); color: player.psInternetReady ? Theme.text : Theme.muted; font.pixelSize: 14 }
+                    ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                        enabled: player.psInternetReady; checked: player.psInternet && player.psInternetReady; onToggled: (v) => player.psInternet = v }
+                }
+                Hint { visible: player.psHasAccount && !dlg.loginOpen; text: player.psInternetReady ? tr("psInternetHint") : tr("psInternetNeedLogin") }
+                Btn { visible: player.psHasAccount && !dlg.loginOpen && !player.psInternetReady; text: tr("psInternetLogin"); enabled: !dlg.busy
+                    onClicked: player.psOpenLogin() }
 
                 // ---- consoles
                 Section { text: tr("psConsoles") }
@@ -410,10 +449,16 @@ Item {
 
                 // ---- picture
                 Section { text: tr("psPicture") }
-                Segmented { width: col.width; model: ["720p", "1080p"]; current: player.psHeight === 720 ? 0 : 1
-                    onPicked: (i) => player.psHeight = i === 0 ? 720 : 1080 }
+                Segmented { width: col.width; model: ["360p", "540p", "720p", "1080p"]; current: [360, 540, 720, 1080].indexOf(player.psHeight)
+                    onPicked: (i) => player.psHeight = [360, 540, 720, 1080][i] }
                 Segmented { width: col.width; model: ["30 fps", "60 fps"]; current: player.psFps === 30 ? 0 : 1
                     onPicked: (i) => player.psFps = i === 0 ? 30 : 60 }
+                Text { font.family: Theme.font; text: tr("psBitrate"); color: Theme.text; font.pixelSize: 14 }
+                Segmented {
+                    readonly property var values: [0, 5000, 10000, 15000, 20000, 30000]
+                    width: col.width; model: [tr("psBitrateAuto"), "5", "10", "15", "20", "30 Mbit/s"]
+                    current: Math.max(0, values.indexOf(player.psBitrate)); onPicked: (i) => player.psBitrate = values[i] }
+                Hint { text: tr("psPictureHint") }
                 Item {
                     width: col.width; height: 36
                     Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
@@ -421,7 +466,45 @@ Item {
                     ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                         checked: player.psHdr; onToggled: (v) => player.psHdr = v }
                 }
+
+                // ---- controller
+                Section { text: tr("controller") }
+                Text { font.family: Theme.font; text: tr("psHaptics"); color: Theme.text; font.pixelSize: 14 }
+                Segmented { width: col.width; model: [tr("psHapticsOff"), tr("psHapticsRumble"), tr("psHapticsOn")]
+                    current: player.psHaptics; onPicked: (i) => player.psHaptics = i }
+                Text { font.family: Theme.font; text: tr("psVibration"); color: Theme.text; font.pixelSize: 14 }
+                Segmented {
+                    readonly property var values: [25, 50, 75, 100]
+                    width: col.width; model: ["25 %", "50 %", "75 %", "100 %"]
+                    current: Math.max(0, values.indexOf(player.psVibration)); onPicked: (i) => player.psVibration = values[i] }
+                Item {
+                    width: col.width; height: 36
+                    Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                        text: tr("psTouchpad"); color: Theme.text; font.pixelSize: 14 }
+                    ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                        checked: player.psTouchpad; onToggled: (v) => player.psTouchpad = v }
+                }
+                Item {
+                    width: col.width; height: 36
+                    Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                        text: tr("psHandheldPads"); color: Theme.text; font.pixelSize: 14 }
+                    ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                        checked: player.psHandheldPads; onToggled: (v) => player.psHandheldPads = v }
+                }
+                Item {
+                    width: col.width; height: 36
+                    Text { font.family: Theme.font; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 70; wrapMode: Text.Wrap
+                        text: tr("psMotion"); color: Theme.text; font.pixelSize: 14 }
+                    ToggleSwitch { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                        checked: player.psMotion; onToggled: (v) => player.psMotion = v }
+                }
                 Hint { text: tr("psControllerHint") }
+
+                // ---- when the stream ends
+                Section { text: tr("psOnEnd") }
+                Segmented { width: col.width; model: [tr("psOnEndAsk"), tr("psOnEndRest"), tr("psOnEndNothing")]
+                    current: player.psOnEnd; onPicked: (i) => player.psOnEnd = i }
+                Hint { text: [tr("psOnEndAskHint"), tr("psOnEndRestHint"), tr("psOnEndNothingHint")][player.psOnEnd] }
                 }
             }
         }
@@ -434,7 +517,7 @@ Item {
             Text {
                 id: statusText
                 anchors { left: parent.left; right: closeBtn.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
-                font.family: Theme.font; font.pixelSize: 13; wrapMode: Text.Wrap
+                font.family: Theme.font; font.pixelSize: 14; wrapMode: Text.Wrap
                 color: dlg.busy ? Theme.accent : player.psMessageError ? Theme.warn : Theme.ok
                 text: dlg.busy ? player.psBusy : player.psMessage
             }

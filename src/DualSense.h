@@ -27,7 +27,8 @@ void clearTriggers();
 class Haptics {
 public:
     // rumble(low, high), 0..255: used when the haptics cannot be played as sound
-    explicit Haptics(std::function<void(int, int)> rumble);
+    // asRumble: always as rumble (not on the controller's sound card); gain: strength 0..1
+    explicit Haptics(std::function<void(int, int)> rumble, bool asRumble = false, double gain = 1.0);
     ~Haptics();
     Haptics(const Haptics&) = delete;
     Haptics& operator=(const Haptics&) = delete;

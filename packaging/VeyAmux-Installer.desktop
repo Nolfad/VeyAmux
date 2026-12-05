@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install VeyAmux NVIDIA
+Name[da]=Installer VeyAmux NVIDIA
+Comment=Downloads the newest VeyAmux, checks it, and puts it in the application menu and in Steam
+Comment[da]=Henter den nyeste VeyAmux, tjekker den og lægger den i programmenuen og i Steam
+Icon=system-software-install
+Terminal=true
+Exec=bash -c "set -e; d=\\$HOME/Applications; mkdir -p \\$d; cd \\$d; u=https://github.com/Nolfad/VeyAmux/releases/latest/download; echo; echo 'VeyAmux: downloading the newest version ...'; echo; curl -fL --retry 3 -o VeyAmux-NVIDIA-x86_64.AppImage.part \\$u/VeyAmux-x86_64.AppImage; curl -fsSL --retry 3 -o VeyAmux-NVIDIA-x86_64.AppImage.zsync \\$u/VeyAmux-x86_64.AppImage.zsync; want=\\$(grep -a -m1 '^SHA-1: ' VeyAmux-NVIDIA-x86_64.AppImage.zsync | cut -c8-47); got=\\$(sha1sum VeyAmux-NVIDIA-x86_64.AppImage.part | cut -c1-40); rm -f VeyAmux-NVIDIA-x86_64.AppImage.zsync; if [ -z \\$want ] || [ \\$want != \\$got ]; then rm -f VeyAmux-NVIDIA-x86_64.AppImage.part; echo 'The download did not match its checksum. Nothing was installed. Press Enter.'; read -r x; exit 1; fi; mv -f VeyAmux-NVIDIA-x86_64.AppImage.part VeyAmux-NVIDIA-x86_64.AppImage; chmod +x VeyAmux-NVIDIA-x86_64.AppImage; echo; echo 'VeyAmux is in '\\$d'. It now adds itself to the application menu and to Steam (Steam restarts).'; setsid -f ./VeyAmux-NVIDIA-x86_64.AppImage --install >/dev/null 2>&1 < /dev/null; sleep 4"

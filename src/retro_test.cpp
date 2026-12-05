@@ -230,6 +230,46 @@ int main(int argc, char** argv) {
             s.close();
         }
     }
+    // a light gun game (tests/gun_core.c): player 1 becomes the core's light gun, player 2 (no gun in the game) stays a
+    // controller, and the gun's position, trigger, off-screen shot and the keyboard's start reach the core
+    if (argc >= 6) {
+        retro::Game g;
+        g.core = argv[5]; g.rom = (dir / "x.guntest").string(); g.title = "gun";
+        std::ofstream(g.rom) << "x";
+        g.systemDir = g.saveDir = g.stateDir = dir.string();
+        g.lightgun = true;
+        retro::setGame(g);
+        retro::Stream s;
+        std::string e;
+        const bool opened = s.open(e);
+        check(opened, ("light gun core: opened " + e).c_str());
+        if (opened) {
+            RawFrame f;
+            auto settle = [&] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); for (int i = 0; i < 5; ++i) s.readLatest(f, 100, e); };
+            auto pixel = [&](int x, int y) {
+                if (f.w <= 0 || f.h <= 0 || x >= f.w || y >= f.h || f.data.size() < size_t(f.w) * f.h * 4) return std::array<int, 3>{-1, -1, -1};
+                const uint8_t* p = f.data.data() + (size_t(y) * f.w + x) * 4;
+                return std::array<int, 3>{p[0], p[1], p[2]};
+            };
+            settle();
+            const int sx = f.w / 64;   // (the picture is scaled up by a whole number)
+            check(retro::info().guns == 1, "light gun core: player 1 is a gun, player 2 a controller");
+            retro::setGun(0, 0.5, -0.5, retro::kGunTrigger);
+            settle();
+            auto a = pixel(1, 1), b = pixel(8 * sx + 1, 1);
+            std::printf("     gun at (0.5, -0.5), trigger: %d,%d,%d  %d,%d,%d\n", a[0], a[1], a[2], b[0], b[1], b[2]);
+            check(a[0] == 255 && std::abs(a[1] - 0xbf) <= 1 && std::abs(a[2] - 0x40) <= 1 && b[0] == 0 && b[2] == 255, "light gun core: position and trigger");
+            retro::setGun(0, 0.0, 0.0, retro::kGunReload);
+            retro::setKeys(1u << 3);   // the keyboard's 1: start
+            settle();
+            a = pixel(1, 1); b = pixel(8 * sx + 1, 1);
+            std::printf("     reload, start: %d,%d,%d  %d,%d,%d\n", a[0], a[1], a[2], b[0], b[1], b[2]);
+            check(a[0] == 255 && b[0] == 255 && b[1] == 255, "light gun core: reload shoots off screen, start");
+            retro::setKeys(0);
+            retro::setGun(0, 0, 0, retro::kGunOff);
+            s.close();
+        }
+    }
     // RetroAchievements signed in, the server out of reach (or answering no): the game runs and closes as without
     {
         retro::Game g;

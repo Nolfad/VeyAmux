@@ -15,7 +15,10 @@ MotionEstimator::~MotionEstimator() {
 
 void MotionEstimator::release() {
     if ((levels_ > 0) && ctx_.device()) vkDeviceWaitIdle(ctx_.device());
-    for (int i = 0; i < kMaxLevels; ++i) { ctx_.destroy(lumA_[i]); ctx_.destroy(lumB_[i]); ctx_.destroy(field_[i]); ctx_.destroy(fieldT_[i]); }
+    for (int i = 0; i < kMaxLevels; ++i) {
+        ctx_.destroy(lumA_[i]); ctx_.destroy(lumB_[i]); ctx_.destroy(field_[i]); ctx_.destroy(fieldT_[i]);
+        ctx_.destroy(fieldR_[i]); ctx_.destroy(fieldRT_[i]);
+    }
     levels_ = 0;
     w_ = h_ = 0;
     havePrev_ = false;
@@ -81,6 +84,7 @@ const ImageRes* MotionEstimator::record(VkCommandBuffer cb, const ImageRes& inpu
         ctx_.computeBarrier();
     }
 
+    lastValid_ = false;
     if (!havePrev_) {
         VkClearColorValue zero{};
         VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -93,49 +97,79 @@ const ImageRes* MotionEstimator::record(VkCommandBuffer cb, const ImageRes& inpu
     // 2) coarse-to-fine Lucas-Kanade against the previous pyramid, filling unreliable vectors on every level
     // Frames wider than 2560 (4K) are estimated down to half resolution and the field is upsampled for level 0: the
     // full-resolution pass would cost ~4x more GPU time for detail frame generation does not need.
-    const bool halfRes = w_ > 2560 && levels_ > 1;
+    levelsPass(cb, curP, prevP, field_, fieldT_);
+    lastValid_ = true;
+    return &field_[0];
+}
+
+void MotionEstimator::levelsPass(VkCommandBuffer cb, ImageRes* a, ImageRes* b, ImageRes* f, ImageRes* ft) {
+    // the finest level actually estimated; finer ones are upsampled only
+    const int finest = std::min(levels_ - 1, std::max(finest_, w_ > 2560 ? 1 : 0));
     for (int i = levels_ - 1; i >= 0; --i) {
         const bool top = i == levels_ - 1;
-        const bool upsampleOnly = halfRes && i == 0;
+        const bool upsampleOnly = i < finest;
         struct { uint32_t w, h, cw, ch, hasCoarse, iterations, p0, p1; } kp{
-            field_[i].width, field_[i].height, top ? 1u : field_[i + 1].width, top ? 1u : field_[i + 1].height,
+            f[i].width, f[i].height, top ? 1u : f[i + 1].width, top ? 1u : f[i + 1].height,
             top ? 0u : 1u, upsampleOnly ? 0u : 3u, 0, 0};
-        const ImageRes* in[] = {&curP[i], &prevP[i], top ? nullptr : &field_[i + 1]};
+        const ImageRes* in[] = {&a[i], &b[i], top ? nullptr : &f[i + 1]};
         if (upsampleOnly) {
-            const ImageRes* out[] = {&field_[0]};
+            const ImageRes* out[] = {&f[i]};
             ctx_.dispatch(lk_, in, 3, out, 1, &kp, sizeof kp, (kp.w + 7) / 8, (kp.h + 7) / 8);
             ctx_.computeBarrier();
-            break;
+            continue;
         }
-        const ImageRes* out[] = {&fieldT_[i]};
+        const ImageRes* out[] = {&ft[i]};
         ctx_.dispatch(lk_, in, 3, out, 1, &kp, sizeof kp, (kp.w + 7) / 8, (kp.h + 7) / 8);
         ctx_.computeBarrier();
         // ping-pong fieldT <-> field, ending in field. The top level has no coarser estimate to fall back on, so it
         // gets enough passes to spread across the frame.
-        const int passes = top ? 9 : (i == levels_ - 2 ? 3 : 1);   // odd: ends in field_
+        const int passes = top ? 9 : (i == levels_ - 2 ? 3 : 1);   // odd: ends in f
         for (int k = 0; k < passes; ++k) {
             struct { uint32_t w, h; float keep; uint32_t p0; } fp{kp.w, kp.h, 0.3f, 0};
             const bool even = (k % 2) == 0;
-            const ImageRes* fin[] = {even ? &fieldT_[i] : &field_[i]};
-            const ImageRes* fout[] = {even ? &field_[i] : &fieldT_[i]};
+            const ImageRes* fin[] = {even ? &ft[i] : &f[i]};
+            const ImageRes* fout[] = {even ? &f[i] : &ft[i]};
             ctx_.dispatch(fill_, fin, 1, fout, 1, &fp, sizeof fp, (kp.w + 7) / 8, (kp.h + 7) / 8);
             ctx_.computeBarrier();
         }
         // sharpen motion boundaries on the finest estimated level (select into fieldT, copy back into field)
-        if (i == (halfRes ? 1 : 0)) {
+        if (i == finest) {
             struct { uint32_t w, h, p0, p1; } sp{kp.w, kp.h, 0, 0};
-            const ImageRes* sin[] = {&curP[i], &prevP[i], &field_[i]};
-            const ImageRes* sout[] = {&fieldT_[i]};
+            const ImageRes* sin[] = {&a[i], &b[i], &f[i]};
+            const ImageRes* sout[] = {&ft[i]};
             ctx_.dispatch(select_, sin, 3, sout, 1, &sp, sizeof sp, (kp.w + 7) / 8, (kp.h + 7) / 8);
             ctx_.computeBarrier();
             VkImageCopy c{};
             c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             c.extent = {kp.w, kp.h, 1};
-            vkCmdCopyImage(cb, fieldT_[i].image, VK_IMAGE_LAYOUT_GENERAL, field_[i].image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            vkCmdCopyImage(cb, ft[i].image, VK_IMAGE_LAYOUT_GENERAL, f[i].image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
             ctx_.computeBarrier();
         }
     }
-    return &field_[0];
+}
+
+const ImageRes* MotionEstimator::recordReverse(VkCommandBuffer cb, std::string& error) {
+    if (levels_ == 0) { error = "motion estimation not ready"; return nullptr; }
+    if (!fieldR_[0].image) {
+        const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        for (int i = 0; i < levels_; ++i) {
+            fieldR_[i] = ctx_.createImage(field_[i].width, field_[i].height, VK_FORMAT_R16G16B16A16_SFLOAT, u);
+            fieldRT_[i] = ctx_.createImage(field_[i].width, field_[i].height, VK_FORMAT_R16G16B16A16_SFLOAT, u);
+            if (!fieldR_[i].image || !fieldRT_[i].image) { error = "Out of GPU memory for motion estimation"; return nullptr; }
+        }
+    }
+    if (!lastValid_) {
+        VkClearColorValue zero{};
+        VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, fieldR_[0].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+        ctx_.computeBarrier();
+        return &fieldR_[0];
+    }
+    ImageRes* curP = curIsA_ ? lumA_ : lumB_;
+    ImageRes* prevP = curIsA_ ? lumB_ : lumA_;
+    levelsPass(cb, prevP, curP, fieldR_, fieldRT_);
+    return &fieldR_[0];
 }
 
 } // namespace veyamux

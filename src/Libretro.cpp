@@ -90,15 +90,21 @@ Game current;
 
 std::atomic<uint32_t> padButtons[4]{}, keyButtons{0};    // players 1-4; the keyboard is player 1
 std::atomic<int16_t> axes[4][4]{};                         // per player: left x, left y, right x, right y
+std::atomic<uint32_t> pointer{0};                         // the touchscreen: x | y << 16 (int16 each), and down
+std::atomic<bool> pointerDown{false};
+std::atomic<uint32_t> gunPos[2]{}, gunBtn[2]{kGunOff, kGunOff};   // light guns: x | y << 16 (int16 each), kGun* buttons
 // what the core reads: the above taken once per frame on the core thread (latchInput), so a press that comes while a
 // frame runs, or between the real frame and the frames ahead of it, is seen from the next frame on and never half
 uint32_t latchedButtons[4]{};
 int16_t latchedAxes[4][4]{};
+uint32_t latchedGunPos[2]{}, latchedGunBtn[2]{};
 void latchInput() {
+    const uint32_t k = keyButtons.load();
     for (int i = 0; i < 4; ++i) {
-        latchedButtons[i] = padButtons[i].load() | (i == 0 ? keyButtons.load() : 0u);
-        for (int k = 0; k < 4; ++k) latchedAxes[i][k] = axes[i][k].load();
+        latchedButtons[i] = padButtons[i].load() | (i == 0 ? k & 0xffffu : i == 1 ? k >> 16 : 0u);
+        for (int a = 0; a < 4; ++a) latchedAxes[i][a] = axes[i][a].load();
     }
+    for (int g = 0; g < 2; ++g) { latchedGunPos[g] = gunPos[g].load(); latchedGunBtn[g] = gunBtn[g].load(); }
 }
 std::atomic<int> runAheadWanted{0};
 std::atomic<bool> rewindWanted{false}, rewindHeld{false};
@@ -166,6 +172,11 @@ int diskInsertIn = 0;            // frames until the tray closes again after a c
 std::atomic<int> disksNow{0}, diskNow{0};
 // OpenGL cores (SET_HW_RENDER, RetroGl.h): what the core asked for, and its picture read back
 bool hwWanted = false;
+// light guns: the core's light gun device for players 1 and 2 (from its controller info), whether its input
+// descriptors name one (the game has a gun), and the players that are guns in the running game
+unsigned gunType[2]{};
+unsigned gunDescPorts = 0;   // (bit per port)
+std::atomic<int> gunPorts{0};
 retro_hw_render_callback hwCb{};
 std::vector<uint8_t> hwPixels;
 uintptr_t RETRO_CALLCONV hwFramebuffer() { return gl::framebuffer(); }
@@ -231,7 +242,19 @@ bool RETRO_CALLCONV environment(unsigned cmd, void* data) {
         pixFmt = f;
         return true;
     }
-    case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
+    case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: {   // (a light gun among them: the game has one)
+        gunDescPorts = 0;
+        for (auto* d = static_cast<const retro_input_descriptor*>(data); d->description; ++d)
+            if ((d->device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN && d->port < 32) gunDescPorts |= 1u << d->port;
+        return true;
+    }
+    case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {     // the devices each player can be: a light gun?
+        const auto* ci = static_cast<const retro_controller_info*>(data);
+        for (unsigned port = 0; ci[port].types && port < 2; ++port)
+            for (unsigned k = 0; k < ci[port].num_types; ++k)
+                if ((ci[port].types[k].id & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) { gunType[port] = ci[port].types[k].id; break; }
+        return true;
+    }
     case RETRO_ENVIRONMENT_SET_MEMORY_MAPS: {   // where the console's memory lies (RetroAchievements reads it)
         const auto* mm = static_cast<const retro_memory_map*>(data);
         if (!mm) return true;
@@ -447,6 +470,36 @@ int16_t RETRO_CALLCONV inputState(unsigned port, unsigned device, unsigned index
         if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return int16_t(b & 0xffff);
         return id < 16 ? int16_t((b >> id) & 1) : 0;
     }
+    if (device == RETRO_DEVICE_POINTER && port == 0 && index == 0) {
+        const uint32_t p = pointer.load();
+        if (id == RETRO_DEVICE_ID_POINTER_X) return int16_t(p & 0xffff);
+        if (id == RETRO_DEVICE_ID_POINTER_Y) return int16_t(p >> 16);
+        if (id == RETRO_DEVICE_ID_POINTER_PRESSED) return pointerDown.load() ? 1 : 0;
+        if (id == RETRO_DEVICE_ID_POINTER_COUNT) return pointerDown.load() ? 1 : 0;
+        return 0;
+    }
+    if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN) {
+        if (port > 1 || index != 0) return 0;
+        const uint32_t gb = latchedGunBtn[port], gp = latchedGunPos[port];
+        const bool off = gb & (kGunOff | kGunReload);   // (the reload button shoots off screen)
+        switch (id) {
+        case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X: return off ? int16_t(-0x8000) : int16_t(gp & 0xffff);
+        case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y: return off ? int16_t(-0x8000) : int16_t(gp >> 16);
+        case RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN: return off ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER: return gb & (kGunTrigger | kGunReload) ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_RELOAD: return gb & kGunReload ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_AUX_A: return gb & kGunAuxA || (b >> RETRO_DEVICE_ID_JOYPAD_A) & 1 ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_AUX_B: return gb & kGunAuxB || (b >> RETRO_DEVICE_ID_JOYPAD_B) & 1 ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_AUX_C: return gb & kGunAuxC || (b >> RETRO_DEVICE_ID_JOYPAD_Y) & 1 ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_START: return gb & kGunStart || (b >> RETRO_DEVICE_ID_JOYPAD_START) & 1 ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_SELECT: return gb & kGunSelect || (b >> RETRO_DEVICE_ID_JOYPAD_SELECT) & 1 ? 1 : 0;
+        case RETRO_DEVICE_ID_LIGHTGUN_DPAD_UP: return (b >> RETRO_DEVICE_ID_JOYPAD_UP) & 1;
+        case RETRO_DEVICE_ID_LIGHTGUN_DPAD_DOWN: return (b >> RETRO_DEVICE_ID_JOYPAD_DOWN) & 1;
+        case RETRO_DEVICE_ID_LIGHTGUN_DPAD_LEFT: return (b >> RETRO_DEVICE_ID_JOYPAD_LEFT) & 1;
+        case RETRO_DEVICE_ID_LIGHTGUN_DPAD_RIGHT: return (b >> RETRO_DEVICE_ID_JOYPAD_RIGHT) & 1;
+        }
+        return 0;
+    }
     if (device == RETRO_DEVICE_ANALOG) {
         if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON)
             return id < 16 && ((b >> id) & 1) ? 0x7fff : 0;
@@ -508,6 +561,8 @@ void coreThread(Runner* r, Game g) {
     memDescs.clear();
     memMap = {};
     hwWanted = false;
+    gunType[0] = gunType[1] = 0;
+    gunPorts = 0;
     hwCb = {};
     shutdownAsked = false;
     diskEject = nullptr; diskGetIndex = nullptr; diskSetIndex = nullptr; diskCount = nullptr; diskInsertIn = 0;
@@ -567,6 +622,20 @@ void coreThread(Runner* r, Game g) {
         return;
     }
     for (unsigned port = 0; port < 4; ++port) core.setControllerPortDevice(port, RETRO_DEVICE_JOYPAD);
+    // light guns: players 1 and 2 become the core's light gun where the game then names one in its inputs (FinalBurn
+    // Neo's gun games); else they stay controllers
+    if (g.lightgun) {
+        int ports = 0;
+        for (unsigned port = 0; port < 2; ++port) {
+            if (!gunType[port]) continue;
+            gunDescPorts = 0;
+            core.setControllerPortDevice(port, gunType[port]);
+            if (gunDescPorts & (1u << port)) ports |= 1 << port;
+            else core.setControllerPortDevice(port, RETRO_DEVICE_JOYPAD);
+        }
+        gunPorts = ports;
+        if (ports) std::fprintf(stderr, "Games: light guns for player%s\n", ports == 3 ? "s 1 and 2" : ports == 1 ? " 1" : " 2");
+    }
     retro_system_av_info av{};
     core.getAvInfo(&av);
     geometry = av.geometry;
@@ -802,6 +871,19 @@ std::string autoStatePath(const std::string& stateDir, const std::string& rom) {
     return (fs::path(stateDir) / (baseName(rom) + ".auto.state")).string();
 }
 void setKeys(uint32_t buttons) { if (remote::on()) remote::setKeys(buttons); else keyButtons = buttons; }
+void setGun(int gun, double x, double y, uint32_t buttons) {
+    if (gun < 0 || gun > 1) return;
+    const int16_t px = int16_t(std::lround(std::clamp(x, -1.0, 1.0) * 0x7fff)), py = int16_t(std::lround(std::clamp(y, -1.0, 1.0) * 0x7fff));
+    if (remote::on()) { remote::setGun(gun, px, py, buttons); return; }
+    gunPos[gun] = uint32_t(uint16_t(px)) | uint32_t(uint16_t(py)) << 16;
+    gunBtn[gun] = buttons;
+}
+void setPointer(bool down, double x, double y) {
+    const int16_t px = int16_t(std::lround(std::clamp(x, -1.0, 1.0) * 0x7fff)), py = int16_t(std::lround(std::clamp(y, -1.0, 1.0) * 0x7fff));
+    if (remote::on()) { remote::setPointer(down, px, py); return; }
+    pointer = uint32_t(uint16_t(px)) | uint32_t(uint16_t(py)) << 16;
+    pointerDown = down;
+}
 
 uint32_t fromPlayStation(uint32_t ps, double l2, double r2) {
     // remoteplay::Button: Cross 0, Circle 1, Square 2, Triangle 3, Left 4, Right 5, Up 6, Down 7, L1 8, R1 9, L3 10,
@@ -937,13 +1019,15 @@ Info info() {
     if (remote::on()) {
         const auto o = remote::info();
         Info i;
-        i.core = o.core; i.fps = o.fps; i.sampleRate = o.sampleRate; i.w = o.w; i.h = o.h; i.aspect = o.aspect;
+        i.core = o.core; i.fps = o.fps; i.sampleRate = o.sampleRate; i.w = o.w; i.h = o.h; i.aspect = o.aspect; i.guns = o.guns;
         return i;
     }
     auto r = get();
     if (!r) return {};
     std::lock_guard i(r->infoM);
-    return r->info;
+    Info out = r->info;
+    out.guns = gunPorts.load();
+    return out;
 }
 
 bool coreLoads(const std::string& corePath, std::string* name, std::string* extensions) {

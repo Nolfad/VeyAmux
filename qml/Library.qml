@@ -41,8 +41,12 @@ Item {
         i = (i + step + list.length) % list.length
         pickSource(list[i].id)
     }
-    function pickSource(id) { detail.item = null; if (isMedia) media.select(id); else games.select(id) }
-    readonly property string currentId: isMedia ? media.current : games.current
+    function pickSource(id) { detail.item = null; webPick = ""; if (isMedia) media.select(id); else games.select(id) }
+    readonly property string currentId: webPick !== "" ? "web:" + webPick : isMedia ? media.current : games.current
+    // a streaming service picked on the left (Netflix, Prime Video, Disney+, HBO Max): its pane instead of the grid
+    property string webPick: ""
+    readonly property var webPicked: { for (const s of player.webServices) if (s.id === webPick) return s; return null }
+    function pickWeb(id) { detail.item = null; webPick = id; player.webOpen() }
     // keep the controller's choice on screen
     function inGrid(it) { for (let x = it; x; x = x.parent) if (x === grid) return true; return false }
     function ensureVisible(it) {
@@ -220,20 +224,47 @@ Item {
                         color: sel ? Theme.heading : Theme.text; font.pixelSize: 15 * lib.k; font.weight: sel ? Font.DemiBold : Font.Normal
                     }
                     Text { id: cnt; anchors { right: parent.right; rightMargin: 12 * lib.k; verticalCenter: parent.verticalCenter }
-                        visible: !lib.isMedia; text: modelData.count !== undefined ? modelData.count : ""; color: Theme.muted; font.family: Theme.font; font.pixelSize: 13 * lib.k }
+                        visible: !lib.isMedia; text: modelData.count !== undefined ? modelData.count : ""; color: Theme.muted; font.family: Theme.font; font.pixelSize: 14 * lib.k }
                     MouseArea { id: sm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: lib.pickSource(modelData.id) }
+                }
+            }
+            // the streaming services, below the own sources
+            Text {
+                visible: lib.isMedia
+                topPadding: 10 * lib.k; leftPadding: 12 * lib.k
+                font.family: Theme.font; text: lib.tr("rpTabWeb"); color: Theme.muted; font.pixelSize: 13 * lib.k; font.capitalization: Font.AllUppercase
+            }
+            Repeater {
+                model: lib.isMedia ? player.webServices : []
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool sel: lib.webPick === modelData.id
+                    width: sideCol.width; height: 46 * lib.k; radius: 11 * Theme.round
+                    color: sel ? Theme.accentSoft : (wm.containsMouse ? Theme.surfaceHover : "transparent")
+                    border.width: sel ? Math.max(1, Theme.edge) : 0; border.color: Theme.accentLine
+                    Image { id: wIcon; source: "icons/tv.svg"; width: 18 * lib.k; height: width; sourceSize: Qt.size(36, 36)
+                        opacity: sel ? 1 : 0.75
+                        anchors { left: parent.left; leftMargin: 12 * lib.k; verticalCenter: parent.verticalCenter } }
+                    Text {
+                        anchors { left: wIcon.right; right: parent.right; leftMargin: 10 * lib.k; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                        font.family: Theme.font; text: modelData.name; elide: Text.ElideRight
+                        color: sel ? Theme.heading : Theme.text; font.pixelSize: 15 * lib.k; font.weight: sel ? Font.DemiBold : Font.Normal
+                    }
+                    MouseArea { id: wm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: lib.pickWeb(modelData.id) }
+                    signal clicked()
+                    onClicked: lib.pickWeb(modelData.id)
                 }
             }
             // a server can be removed (its sign-in is forgotten)
             Btn {
-                visible: lib.isMedia && lib.currentId !== "local"
+                visible: lib.isMedia && lib.webPick === "" && lib.currentId !== "local"
                 width: sideCol.width; icon: "icons/trash.svg"; text: lib.tr("mediaRemoveServer")
                 onClicked: media.removeSource(lib.currentId)
             }
             Item { width: 1; height: 10 * lib.k }
             Text {
                 visible: !lib.isMedia && games.folder !== ""
-                width: sideCol.width; wrapMode: Text.WrapAnywhere; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12 * lib.k
+                width: sideCol.width; wrapMode: Text.WrapAnywhere; font.family: Theme.font; color: Theme.dim; font.pixelSize: 13 * lib.k
                 text: games.folder
             }
         }
@@ -266,8 +297,35 @@ Item {
     Connections { target: media; function onItemsChanged() { wantTimer.restart() } }
     // only the cards on screen (and a screen beyond) are made: a library of thousands of films or 600 arcade games
     // opens at once, and the mouse and controller keep working
+    // a streaming service: sign in once, then watch (VeyAmux's browser with the user's own Widevine)
+    Column {
+        id: webPane
+        visible: lib.isMedia && lib.webPicked !== null
+        anchors { left: side.right; right: parent.right; top: header.bottom; leftMargin: 28 * lib.k; rightMargin: 28 * lib.k; topMargin: 24 * lib.k }
+        spacing: 14 * lib.k
+        readonly property string st: player.webState
+        Text { font.family: Theme.headFont; text: lib.webPicked ? lib.webPicked.name : ""; color: Theme.heading; font.pixelSize: 30 * lib.k; font.weight: Font.Bold }
+        Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.label; font.pixelSize: 15 * lib.k; text: lib.tr("webIntro") }
+        Text { visible: player.webMessage !== ""; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.warn; font.pixelSize: 14 * lib.k; text: player.webMessage }
+        Text { visible: webPane.st === "needBrowser"; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.warn; font.pixelSize: 14 * lib.k; text: lib.tr("webNeedBrowser") }
+        Text { visible: webPane.st === "needBrowser" && player.xcState === "installing"; font.family: Theme.font; color: Theme.accent; font.pixelSize: 14 * lib.k
+            text: lib.tr("xcInstalling") + " " + player.xcProgress + " %" }
+        Connections { target: player; function onXcChanged() { if (lib.webPick !== "" && player.webState === "needBrowser" && player.xcState === "ready") player.webOpen() } }
+        Text { visible: webPane.st === "noWidevine"; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.warn; font.pixelSize: 14 * lib.k; text: lib.tr("webNoWidevine") }
+        Row {
+            spacing: 10 * lib.k
+            Btn { visible: webPane.st === "needBrowser" && player.xcState !== "installing"; primary: true; text: lib.tr("xcInstall"); onClicked: player.xcInstall() }
+            Btn { visible: webPane.st === "noWidevine"; text: lib.tr("webCheckAgain"); onClicked: player.webOpen() }
+            Btn { visible: webPane.st === "ready" || webPane.st === "signIn"; primary: true; icon: "icons/play.svg"; text: lib.tr("webWatch")
+                enabled: webPane.st === "ready"; onClicked: { const id = lib.webPick; lib.close(); player.webPlay(id) } }
+            Btn { visible: webPane.st === "ready" || webPane.st === "signIn"; text: lib.tr("webSignIn"); enabled: webPane.st === "ready"
+                onClicked: player.webSignIn(lib.webPick) }
+        }
+        Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 14 * lib.k; text: lib.tr("webNote") }
+    }
     GridView {
         id: grid
+        visible: lib.webPick === "" || !lib.isMedia
         anchors { left: side.right; right: parent.right; top: header.bottom; bottom: parent.bottom; leftMargin: 18 * lib.k; rightMargin: 18 * lib.k; topMargin: 14 * lib.k }
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -332,7 +390,7 @@ Item {
                     Text { width: parent.width; elide: Text.ElideRight; font.family: Theme.font; color: Theme.heading
                         font.pixelSize: 14 * lib.k; font.weight: Font.DemiBold; text: lib.itemTitle(cell.modelData) }
                     Text { width: parent.width; elide: Text.ElideRight; font.family: Theme.font; color: Theme.muted
-                        font.pixelSize: 12 * lib.k; text: cell.modelData.sub || "" }
+                        font.pixelSize: 13 * lib.k; text: cell.modelData.sub || "" }
                 }
                 MouseArea { id: cm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: lib.activate(cell.modelData, cell.index) }
             }
@@ -410,7 +468,7 @@ Item {
                         font.pixelSize: 22 * Theme.headScale * lib.k; font.weight: Font.DemiBold; text: detail.item ? detail.item.title : "" }
                     Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.label; font.pixelSize: 14 * lib.k
                         text: detail.item ? (detail.item.sub || "") : "" }
-                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 13 * lib.k
+                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 14 * lib.k
                         maximumLineCount: 8; elide: Text.ElideRight; visible: text !== ""
                         text: detail.item && detail.item.overview ? detail.item.overview : "" }
                     Item { width: 1; height: 6 * lib.k }
@@ -442,7 +500,7 @@ Item {
                     }
                     Text {
                         visible: !lib.isMedia && detail.item && games.biosHint(detail.item.system) !== ""
-                        width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12 * lib.k
+                        width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 13 * lib.k
                         text: detail.item ? lib.tr("gamesBiosHint").replace("%1", games.biosHint(detail.item.system)) : ""
                     }
                 }
@@ -483,7 +541,7 @@ Item {
                 Column {
                     visible: addDlg.kind === "ra"
                     width: parent.width; spacing: 8 * lib.k
-                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 13 * lib.k
+                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 14 * lib.k
                         text: games.raUser !== "" ? lib.tr("raSignedInAs").replace("%1", games.raUser) : lib.tr("raHint") }
                     Field { id: raUserIn; visible: games.raUser === ""; width: parent.width; placeholder: lib.tr("mediaUser") }
                     Field { id: raPassIn; visible: games.raUser === ""; width: parent.width; placeholder: lib.tr("mediaPassword"); secret: true
@@ -500,7 +558,7 @@ Item {
                 Column {
                     visible: addDlg.kind === "jellyfin" && media.login.kind !== "quick"
                     width: parent.width; spacing: 8 * lib.k
-                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 13 * lib.k; text: lib.tr("mediaJellyfinHint") }
+                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 14 * lib.k; text: lib.tr("mediaJellyfinHint") }
                     Field { id: jfUrl; width: parent.width; placeholder: "http://192.168.1.10:8096" }
                     Field { id: jfUser; width: parent.width; placeholder: lib.tr("mediaUser") }
                     Field { id: jfPass; width: parent.width; placeholder: lib.tr("mediaPassword"); secret: true
@@ -517,18 +575,18 @@ Item {
                 Column {
                     visible: addDlg.kind !== "ra" && (media.login.kind === "quick" || addDlg.kind === "plex")
                     width: parent.width; spacing: 10 * lib.k
-                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 13 * lib.k
+                    Text { width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.muted; font.pixelSize: 14 * lib.k
                         text: lib.tr(media.login.kind === "quick" ? "mediaQuickHint" : "mediaPlexHint") }
                     Text { anchors.horizontalCenter: parent.horizontalCenter; font.family: "monospace"; font.letterSpacing: 6 * lib.k
                         color: Theme.heading; font.pixelSize: 38 * lib.k; font.weight: Font.Bold
                         text: media.login.code || "…" }
                     Text { visible: addDlg.kind === "plex"; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim
-                        font.pixelSize: 12 * lib.k; text: lib.tr("mediaPlexPass") }
+                        font.pixelSize: 13 * lib.k; text: lib.tr("mediaPlexPass") }
                     Row {
                         spacing: 8 * lib.k
                         Image { source: "icons/spinner.svg"; width: 18 * lib.k; height: width; sourceSize: Qt.size(36, 36); anchors.verticalCenter: parent.verticalCenter
                             RotationAnimation on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: addDlg.visible } }
-                        Text { anchors.verticalCenter: parent.verticalCenter; font.family: Theme.font; color: Theme.label; font.pixelSize: 13 * lib.k; text: lib.tr("mediaWaiting") }
+                        Text { anchors.verticalCenter: parent.verticalCenter; font.family: Theme.font; color: Theme.label; font.pixelSize: 14 * lib.k; text: lib.tr("mediaWaiting") }
                     }
                     Btn { text: lib.tr("cancel"); onClicked: lib.back() }
                 }

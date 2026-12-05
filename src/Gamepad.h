@@ -41,7 +41,8 @@ signals:
     void grabbedChanged();
     // Select + Start, or Guide held: open / close the menu
     void menuCombo();
-    // menu navigation (repeats while held): "up", "down", "left", "right", "a", "b", "lb", "rb"
+    // menu navigation (repeats while held): "up", "down", "left", "right", "a", "b", "lb", "rb"; and "x", "y" (the
+    // on-screen keyboard)
     void button(const QString& name);
     // while the menu is closed (for the demo scene): sticks -1..1, triggers 0..1 (bumpers count as triggers),
     // left stick click; and "y" pressed
@@ -77,6 +78,10 @@ private:
         double ax[6]{};
         bool trig[2]{};
         bool analogTrig[2]{};            // L2 / R2 have an axis: their digital button is ignored (else any touch = full)
+        // X / Y by their labels, not their place: Xbox-style drivers (xpad, Steam Input's virtual pad, the Steam Deck)
+        // send the X button (left) as BTN_X = BTN_NORTH and Y (top) as BTN_Y = BTN_WEST; PlayStation and Nintendo
+        // drivers send them by place. Swapped on the way in, so the left button is always "x" / Square.
+        bool labelXY = false;
     };
     void padKey(Pad& p, int code, bool down, bool dup);
     void markTwins(const QString& firstPath, const QString& laterPath);

@@ -235,7 +235,7 @@ QString tool(const QString& program, const QStringList& args, int timeoutMs, int
 bool secretKey(const QString& key) {
     const QString k = key.toLower();
     for (const char* s : {"key", "token", "password", "secret", "account", "regist", "psn", "morning", "credential",
-                          "pin", "cookie", "auth", "mac", "url"})
+                          "pin", "pass", "cookie", "auth", "mac", "url", "npsso", "duid"})   // ("pass": passcode, passphrase)
         if (k.contains(QLatin1String(s))) return true;
     return false;
 }
@@ -294,7 +294,7 @@ QString systemInfo() {
     for (const QString& kv : QProcess::systemEnvironment()) {
         const QString k = kv.section('=', 0, 0);
         if (k.startsWith("VEYAMUX_") || k.startsWith("QSG_") || k.startsWith("RADV_") || k.startsWith("MESA_") ||
-            k.startsWith("VK_") || k.startsWith("ENABLE_") || k.startsWith("LSFG_") || k == "QT_QPA_PLATFORM" ||
+            k.startsWith("VK_") || k.startsWith("ENABLE_") || k.startsWith("LSFG_") || k.startsWith("AFMF_") || k == "DISABLE_AFMF" || k == "QT_QPA_PLATFORM" ||
             k == "QT_SCALE_FACTOR" || k == "QT_VULKAN_LIB" || k == "DXVK_HDR" || k == "PROTON_ENABLE_HDR")
             env << (secretKey(k) ? k + "=(hidden)" : kv);
     }

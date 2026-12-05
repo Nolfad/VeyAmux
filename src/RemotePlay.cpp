@@ -1,5 +1,6 @@
 // VeyAmux for Linux: PlayStation Remote Play through chiaki-ng's library (see RemotePlay.h).
 #include "RemotePlay.h"
+#include "HidInput.h"
 #include "DualSense.h"
 #include "CaptureSource.h"
 
@@ -11,6 +12,12 @@ extern "C" {
 #include <chiaki/discoveryservice.h>
 #include <chiaki/log.h>
 #include <chiaki/opusdecoder.h>
+#include <chiaki/audio.h>
+#include <chiaki/opusencoder.h>
+#include <chiaki/orientation.h>
+#include <chiaki/remote/holepunch.h>
+#include <pulse/simple.h>
+#include <pulse/error.h>
 #include <chiaki/regist.h>
 #include <chiaki/session.h>
 #include <libavcodec/avcodec.h>
@@ -29,6 +36,9 @@ extern "C" {
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
+#include <openssl/evp.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -38,6 +48,9 @@ extern "C" {
 #include <thread>
 
 namespace veyamux::remoteplay {
+
+// the console's video packets since VeyAmux started (a stream that gets none is stuck: the bridge reconnects it)
+static std::atomic<uint64_t> g_videoPackets{0};
 
 namespace {
 
@@ -222,7 +235,14 @@ std::string jsonString(const std::string& text, const char* key) {
 }
 } // namespace
 
-std::string psnLoginUrl() {
+std::string newClientDuid() {
+    char buf[CHIAKI_DUID_STR_SIZE]{};
+    size_t n = sizeof buf;
+    if (chiaki_holepunch_generate_client_device_uid(buf, &n) != CHIAKI_ERR_SUCCESS) return {};
+    return std::string(buf);
+}
+
+std::string psnLoginUrl(const std::string& clientDuid) {
     std::string s = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize?service_entity=urn:service-entity:psn"
                     "&response_type=code&client_id=";
     s += kClientId;
@@ -231,10 +251,12 @@ std::string psnLoginUrl() {
     s += "&scope=psn:clientapp%20referenceDataService:countryConfig.read%20pushNotification:webSocket.desktop.connect"
          "%20sessionManager:remotePlaySession.system.update&request_locale=en_US&ui=pr&service_logo=ps"
          "&layout_type=popup&smcid=remoteplay&prompt=always&PlatformPrivacyWs1=minimal&";
+    // (the device ID makes the sign-in's token usable for Remote Play over the internet)
+    if (!clientDuid.empty()) s += "duid=" + clientDuid;
     return s;
 }
 
-bool psnAccountId(const std::string& redirectUrl, std::string& accountId, std::string& error) {
+bool psnAccountId(const std::string& redirectUrl, std::string& accountId, std::string& refreshToken, std::string& error) {
     libInit();
     // the code: ...redirect?code=XXXX&cid=...
     const size_t at = redirectUrl.find("code=");
@@ -247,6 +269,7 @@ bool psnAccountId(const std::string& redirectUrl, std::string& accountId, std::s
     if (!httpRequest(kTokenUrl, &body, reply, error)) return false;
     const std::string token = jsonString(reply, "access_token");
     if (token.empty()) { error = "No access token from PlayStation Network (the code is used once: log in again)"; return false; }
+    refreshToken = jsonString(reply, "refresh_token");
     reply.clear();
     if (!httpRequest(std::string(kTokenUrl) + "/" + token, nullptr, reply, error)) return false;
     const std::string user = jsonString(reply, "user_id");
@@ -260,6 +283,79 @@ bool psnAccountId(const std::string& redirectUrl, std::string& accountId, std::s
     accountId = b64;
     return true;
 }
+
+// ------------------------------------------------------------------ over the internet
+
+namespace {
+// (a holepunch session keeps its log for its whole life, also inside the stream's session)
+ChiakiLog* internetLog() {
+    static ChiakiLog log;
+    static std::once_flag once;
+    std::call_once(once, [] { initLog(&log); });
+    return &log;
+}
+}
+
+bool prepareInternet(const Registered& r, std::string& refreshToken, void*& out, std::string& error) {
+    libInit();
+    out = nullptr;
+    if (refreshToken.empty()) { error = "Log in to PlayStation Network again to play over the internet"; return false; }
+    // a fresh access token (it lives an hour); the refresh token may be replaced
+    std::string body = "grant_type=refresh_token&refresh_token=" + refreshToken + "&scope=" + kScope + "&token_format=jwt";
+    std::string reply;
+    if (!httpRequest(kTokenUrl, &body, reply, error)) {
+        std::fprintf(stderr, "Remote Play over the internet: renewing the sign-in failed: %s\n", error.c_str());
+        error = "PlayStation Network did not renew the sign-in: log in again";
+        return false;
+    }
+    const std::string access = jsonString(reply, "access_token");
+    if (access.empty()) { error = "PlayStation Network did not renew the sign-in: log in again"; return false; }
+    if (const std::string nr = jsonString(reply, "refresh_token"); !nr.empty()) refreshToken = nr;
+    ChiakiLog* log = internetLog();
+    const ChiakiHolepunchConsoleType type = r.ps5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4;
+    ChiakiHolepunchDeviceInfo* devices = nullptr;
+    size_t count = 0;
+    if (chiaki_holepunch_list_devices(access.c_str(), type, &devices, &count, log) != CHIAKI_ERR_SUCCESS) {
+        error = "PlayStation Network did not list the account's consoles";
+        return false;
+    }
+    int pick = -1, usable = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!devices[i].remoteplay_enabled) continue;
+        ++usable;
+        if (pick < 0) pick = int(i);
+        if (std::string(devices[i].device_name) == r.name) { pick = int(i); break; }
+    }
+    std::fprintf(stderr, "Remote Play over the internet: %zu %s on the account, %d with Remote Play on%s\n", count,
+                 r.ps5 ? "PS5" : "PS4", usable, pick >= 0 && std::string(devices[pick].device_name) == r.name ? ", this one by its name" : "");
+    if (pick < 0 || (usable > 1 && std::string(devices[pick].device_name) != r.name)) {
+        chiaki_holepunch_free_device_list(&devices);
+        error = pick < 0 ? "PlayStation Network knows no console of this account with Remote Play turned on"
+                         : "PlayStation Network has several consoles and none by this name";
+        return false;
+    }
+    uint8_t uid[32];
+    std::memcpy(uid, devices[pick].device_uid, sizeof uid);
+    chiaki_holepunch_free_device_list(&devices);
+    ChiakiHolepunchSession hp = chiaki_holepunch_session_init(access.c_str(), log);
+    if (!hp) { error = "Remote Play over the internet could not start"; return false; }
+    auto fail = [&](const char* step) {
+        std::fprintf(stderr, "Remote Play over the internet: %s failed\n", step);
+        chiaki_holepunch_session_fini(hp);
+        error = "The console could not be reached over the internet: " + std::string(step);
+        return false;
+    };
+    chiaki_holepunch_upnp_discover(hp);   // (a router with UPnP helps; none is fine)
+    if (chiaki_holepunch_session_create(hp) != CHIAKI_ERR_SUCCESS) return fail("PSN session");
+    if (holepunch_session_create_offer(hp) != CHIAKI_ERR_SUCCESS) return fail("offer");
+    if (chiaki_holepunch_session_start(hp, uid, type) != CHIAKI_ERR_SUCCESS) return fail("console start");
+    if (chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL) != CHIAKI_ERR_SUCCESS) return fail("connection through the routers");
+    std::fprintf(stderr, "Remote Play over the internet: the control connection is open\n");
+    out = hp;
+    return true;
+}
+
+void dropInternet(void* session) { if (session) chiaki_holepunch_session_fini(static_cast<ChiakiHolepunchSession>(session)); }
 
 // ------------------------------------------------------------------ registration / wake
 
@@ -392,6 +488,7 @@ struct Stream::Impl {
     bool quit = false;
     std::string quitReason;
     bool pinSent = false;
+    std::thread pinThread;   // hands the login passcode over (not from the event callback: see LOGIN_PIN_REQUEST)
 
     std::mutex audioM;
     std::deque<int16_t> audio;   // interleaved stereo, 48 kHz
@@ -399,6 +496,21 @@ struct Stream::Impl {
 
     std::mutex ctrlM;
     ChiakiControllerState ctrl{};
+    int8_t touchId[2] = {-1, -1};        // chiaki's touch of each finger (-1: up)
+    bool padButton = false;              // a handheld's touchpad pressed down
+    ChiakiOrientationTracker orient{};   // motion: gyro + accelerometer -> the controller's orientation
+    std::chrono::steady_clock::time_point touchClickUntil{};   // a tap holds the touchpad button until then
+
+    // the PS5's microphone: this PC's default input, Opus to the console
+    std::mutex micM;
+    ChiakiOpusEncoder micEnc{};
+    bool micInit = false, micConnected = false;
+    std::atomic<bool> micOn{false};
+    std::thread micThread;
+    void micStop() {
+        micOn = false;
+        if (micThread.joinable()) micThread.join();
+    }
 
     std::atomic<double> decodeMs{0};
     std::atomic<uint64_t> framesLost{0};
@@ -414,10 +526,14 @@ struct Stream::Impl {
     ~Impl() { stop(); }
 
     void stop() {
+        hidinput::stop();
+        if (pinThread.joinable()) pinThread.join();
+        micStop();
         if (started) { chiaki_session_stop(&session); chiaki_session_join(&session); started = false; }
         if (dualSense) { haptics.reset(); dualsense::clearTriggers(); dualSense = false; }
         if (sessionInit) { chiaki_session_fini(&session); sessionInit = false; }
         if (opusInit) { chiaki_opus_decoder_fini(&opus); opusInit = false; }
+        if (micInit) { chiaki_opus_encoder_fini(&micEnc); micInit = false; }
         if (dec) avcodec_free_context(&dec);
         if (pkt) av_packet_free(&pkt);
         if (frame) av_frame_free(&frame);
@@ -464,6 +580,7 @@ struct Stream::Impl {
 
     static bool videoCb(uint8_t* buf, size_t size, int32_t framesLost, bool, void* user) {
         auto* s = static_cast<Impl*>(user);
+        g_videoPackets.fetch_add(1, std::memory_order_relaxed);
         if (framesLost > 0) s->framesLost += uint64_t(framesLost);
         return s->decode(buf, size);
     }
@@ -564,8 +681,17 @@ struct Stream::Impl {
             const std::string& pc = s->cfg.passcode;
             if (!pc.empty() && !e->login_pin_request.pin_incorrect && !s->pinSent) {
                 s->pinSent = true;
-                chiaki_session_set_login_pin(&s->session, reinterpret_cast<const uint8_t*>(pc.data()), pc.size());
+                // chiaki sends this event from its session thread while it holds the session's state mutex, which
+                // chiaki_session_set_login_pin locks too: called here, the session thread waited on itself for good
+                // (VeyAmux froze on the console's passcode screen). chiaki-ng's own app sets the PIN later, from its UI
+                // thread; so does VeyAmux, from a thread of its own.
+                std::fprintf(stderr, "Remote Play: the console asks for its login passcode; sending it\n");
+                s->pinThread = std::thread([s, pc] {
+                    chiaki_session_set_login_pin(&s->session, reinterpret_cast<const uint8_t*>(pc.data()), pc.size());
+                });
             } else {
+                std::fprintf(stderr, "Remote Play: the console asks for its login passcode (%s)\n",
+                             pc.empty() ? "none saved" : "the saved one was wrong");
                 std::lock_guard l(s->m);
                 s->quit = true;
                 s->quitReason = pc.empty() ? "The console asks for its login passcode: enter it in the Remote Play window"
@@ -582,7 +708,8 @@ struct Stream::Impl {
         case CHIAKI_EVENT_RUMBLE: {
             std::function<void(int, int)> cb;
             { std::lock_guard l(g_cfgM); cb = g_rumble; }
-            if (cb) cb(e->rumble.left, e->rumble.right);
+            const double v = s->cfg.vibration;
+            if (cb) cb(int(std::lround(e->rumble.left * v)), int(std::lround(e->rumble.right * v)));
             break;
         }
         default:
@@ -618,7 +745,9 @@ bool Stream::open(const std::string& path, std::string& error) {
     close();
     libInit();
     auto p = std::make_unique<Impl>();
-    { std::lock_guard l(g_cfgM); p->cfg = g_cfg; }
+    { std::lock_guard l(g_cfgM); p->cfg = g_cfg; g_cfg.internet = nullptr; }   // (a PSN connection is used once)
+    // the PSN connection belongs to this stream: ended here when the stream fails before chiaki's session has it
+    struct InternetGuard { void* s; ~InternetGuard() { dropInternet(s); } } guard{p->cfg.internet};
     const std::string id = path.rfind("ps:", 0) == 0 ? path.substr(3) : path;
     if (p->cfg.console.id != id) { error = "Choose the PlayStation in the Remote Play window first"; return false; }
     initLog(&p->log);
@@ -642,13 +771,19 @@ bool Stream::open(const std::string& path, std::string& error) {
         return false;
     }
     std::memcpy(ci.regist_key, key, sizeof ci.regist_key);
+    const int lines = p->cfg.height;
     chiaki_connect_video_profile_preset(&ci.video_profile,
-                                        p->cfg.height <= 720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p,
+                                        lines <= 360 ? CHIAKI_VIDEO_RESOLUTION_PRESET_360p
+                                        : lines <= 540 ? CHIAKI_VIDEO_RESOLUTION_PRESET_540p
+                                        : lines <= 720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p,
                                         p->cfg.fps <= 30 ? CHIAKI_VIDEO_FPS_PRESET_30 : CHIAKI_VIDEO_FPS_PRESET_60);
     if (ps5) {
         ci.video_profile.codec = hdr ? CHIAKI_CODEC_H265_HDR : CHIAKI_CODEC_H265;
         if (ci.video_profile.height >= 1080) ci.video_profile.bitrate = 30000;
     }
+    if (p->cfg.bitrate > 0) ci.video_profile.bitrate = unsigned(std::clamp(p->cfg.bitrate, 1000, 50000));
+    std::fprintf(stderr, "Remote Play: %ux%u, %u fps, %u kbit/s%s\n", ci.video_profile.width, ci.video_profile.height,
+                 ci.video_profile.max_fps, ci.video_profile.bitrate, p->cfg.internet ? ", over the internet" : "");
     ci.video_profile_auto_downgrade = true;
     ci.enable_keyboard = false;
     // (VEYAMUX_DUALSENSE=0: always connect as a DualShock 4, plain rumble only)
@@ -657,8 +792,18 @@ bool Stream::open(const std::string& path, std::string& error) {
     ci.enable_idr_on_fec_failure = true;
     ci.packet_loss_max = 0.05;
     ci.auto_regist = false;
-    ci.holepunch_session = nullptr;
+    ci.holepunch_session = static_cast<ChiakiHolepunchSession>(p->cfg.internet);
     ci.rudp_sock = nullptr;
+    if (p->cfg.internet) {
+        uint8_t acc[CHIAKI_PSN_ACCOUNT_ID_SIZE]{};
+        size_t accSize = sizeof acc;
+        if (chiaki_base64_decode(p->cfg.accountIdBase64.c_str(), p->cfg.accountIdBase64.size(), acc, &accSize) == CHIAKI_ERR_SUCCESS &&
+            accSize == sizeof acc)
+            std::memcpy(ci.psn_account_id, acc, sizeof acc);
+        p->hostStr.clear();
+        ci.host = p->hostStr.c_str();
+    }
+    guard.s = nullptr;   // (chiaki's session ends the PSN connection with itself, also when it fails)
     if (chiaki_session_init(&p->session, &ci, &p->log) != CHIAKI_ERR_SUCCESS) { error = "Could not start Remote Play"; return false; }
     p->sessionInit = true;
     chiaki_opus_decoder_init(&p->opus, &p->log);
@@ -669,27 +814,54 @@ bool Stream::open(const std::string& path, std::string& error) {
     chiaki_session_set_audio_sink(&p->session, &sink);
     chiaki_session_set_video_sample_cb(&p->session, Impl::videoCb, p.get());
     chiaki_session_set_event_cb(&p->session, Impl::eventCb, p.get());
-    if (p->dualSense) {
+    if (p->dualSense && p->cfg.haptics > 0) {
         p->haptics = std::make_unique<dualsense::Haptics>([](int low, int high) {
             std::function<void(int, int)> cb;
             { std::lock_guard l(g_cfgM); cb = g_rumble; }
             if (cb) cb(low, high);
-        });
+        }, p->cfg.haptics == 1, p->cfg.vibration);
         ChiakiAudioSink hs{};
         hs.user = p.get();
         hs.frame_cb = Impl::hapticsCb;
         chiaki_session_set_haptics_sink(&p->session, &hs);
     }
     chiaki_controller_state_set_idle(&p->ctrl);
+    chiaki_orientation_tracker_init(&p->orient);
     if (chiaki_session_start(&p->session) != CHIAKI_ERR_SUCCESS) { error = "Could not connect to the console"; return false; }
     p->started = true;
     p_ = std::move(p);
-    std::lock_guard l(g_activeM);
-    g_active = p_.get();
+    {
+        std::lock_guard l(g_activeM);
+        g_active = p_.get();
+    }
+    // motion and a handheld's touchpads, read from the devices themselves (HidInput.h)
+    hidinput::Callbacks cb;
+    cb.motion = [](float gx, float gy, float gz, float ax, float ay, float az, uint32_t ts) {
+        std::lock_guard l(g_activeM);
+        Stream::Impl* s = g_active;
+        if (!s || !s->started) return;
+        std::lock_guard c(s->ctrlM);
+        chiaki_orientation_tracker_update(&s->orient, gx, gy, gz, ax, ay, az, nullptr, true, ts);
+        chiaki_orientation_tracker_apply_to_controller_state(&s->orient, &s->ctrl);
+        chiaki_session_set_controller_state(&s->session, &s->ctrl);
+    };
+    cb.touch = [](int finger, bool down, double x, double y) { touch(finger, down, x, y); };
+    cb.padButton = [](bool down) {
+        std::lock_guard l(g_activeM);
+        Stream::Impl* s = g_active;
+        if (!s || !s->started) return;
+        std::lock_guard c(s->ctrlM);
+        s->padButton = down;
+        if (down) s->ctrl.buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+        else s->ctrl.buttons &= ~uint32_t(CHIAKI_CONTROLLER_BUTTON_TOUCHPAD);
+        chiaki_session_set_controller_state(&s->session, &s->ctrl);
+    };
+    hidinput::start(p_->cfg.motion, p_->cfg.handheldPads, std::move(cb));
     return true;
 }
 
 void Stream::close() {
+    hidinput::stop();   // (its callbacks take g_activeM: stopped first)
     { std::lock_guard l(g_activeM); if (g_active == p_.get()) g_active = nullptr; }
     p_.reset();
 }
@@ -708,12 +880,115 @@ Stream::Result Stream::readLatest(RawFrame& out, int timeoutMs, std::string& err
     return Result::Timeout;
 }
 
-int Stream::width() const { return p_ && p_->cfg.height <= 720 ? 1280 : 1920; }
-int Stream::height() const { return p_ && p_->cfg.height <= 720 ? 720 : 1080; }
+namespace {
+int linesOf(int h) { return h <= 360 ? 360 : h <= 540 ? 540 : h <= 720 ? 720 : 1080; }
+}
+int Stream::width() const { return linesOf(p_ ? p_->cfg.height : 1080) * 16 / 9; }
+int Stream::height() const { return linesOf(p_ ? p_->cfg.height : 1080); }
 double Stream::fps() const { return p_ ? (p_->cfg.fps <= 30 ? 30.0 : 60.0) : 60.0; }
 std::string Stream::name() const { return p_ ? p_->cfg.console.name + " (Remote Play)" : "Remote Play"; }
 
 bool active() { std::lock_guard l(g_activeM); return g_active != nullptr; }
+
+void touch(int finger, bool down, double x, double y) {
+    if (finger < 0 || finger > 1) return;
+    std::lock_guard l(g_activeM);
+    Stream::Impl* s = g_active;
+    if (!s || !s->started) return;
+    // the touchpad's own size: PS5 1920 x 1080, PS4 1920 x 942
+    const uint16_t tx = uint16_t(std::lround(std::clamp(x, 0.0, 1.0) * 1919));
+    const uint16_t ty = uint16_t(std::lround(std::clamp(y, 0.0, 1.0) * (s->cfg.console.ps5 ? 1079 : 941)));
+    std::lock_guard c(s->ctrlM);
+    int8_t& id = s->touchId[finger];
+    if (down && id < 0) id = chiaki_controller_state_start_touch(&s->ctrl, tx, ty);
+    else if (down) chiaki_controller_state_set_touch_pos(&s->ctrl, uint8_t(id), tx, ty);
+    else if (id >= 0) { chiaki_controller_state_stop_touch(&s->ctrl, uint8_t(id)); id = -1; }
+    else return;
+    chiaki_session_set_controller_state(&s->session, &s->ctrl);
+}
+
+void touchClick() {
+    {
+        std::lock_guard l(g_activeM);
+        Stream::Impl* s = g_active;
+        if (!s || !s->started) return;
+        std::lock_guard c(s->ctrlM);
+        s->touchClickUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+        s->ctrl.buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+        chiaki_session_set_controller_state(&s->session, &s->ctrl);
+    }
+    // released again a moment later (the controller's own state does not have it)
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        std::lock_guard l(g_activeM);
+        Stream::Impl* s = g_active;
+        if (!s || !s->started) return;
+        std::lock_guard c(s->ctrlM);
+        if (std::chrono::steady_clock::now() < s->touchClickUntil) return;
+        s->ctrl.buttons &= ~uint32_t(CHIAKI_CONTROLLER_BUTTON_TOUCHPAD);
+        chiaki_session_set_controller_state(&s->session, &s->ctrl);
+    }).detach();
+}
+
+bool setMicrophone(bool on, std::string& error) {
+    std::lock_guard l(g_activeM);
+    Stream::Impl* s = g_active;
+    if (!s || !s->started) { error = "No Remote Play stream"; return false; }
+    if (!s->cfg.console.ps5) { error = "The microphone works with a PS5"; return false; }
+    std::lock_guard m(s->micM);
+    if (on == s->micOn.load()) return true;
+    if (!on) {
+        s->micStop();
+        chiaki_session_toggle_microphone(&s->session, true);
+        std::fprintf(stderr, "Remote Play: microphone off\n");
+        return true;
+    }
+    if (!s->micInit) {
+        // what chiaki-ng sends: mono, 16 bit, 48 kHz, 10 ms frames
+        chiaki_opus_encoder_init(&s->micEnc, &s->log);
+        ChiakiAudioHeader h;
+        chiaki_audio_header_set(&h, 1, 16, 48000, 480);
+        chiaki_opus_encoder_header(&h, &s->micEnc, &s->session);
+        s->micInit = true;
+    }
+    if (!s->micConnected) {
+        if (chiaki_session_connect_microphone(&s->session) != CHIAKI_ERR_SUCCESS) { error = "The console did not take the microphone"; return false; }
+        s->micConnected = true;
+    }
+    chiaki_session_toggle_microphone(&s->session, false);
+    s->micOn = true;
+    s->micThread = std::thread([s] {
+        pa_sample_spec ss{PA_SAMPLE_S16LE, 48000, 1};
+        pa_buffer_attr a{};
+        a.maxlength = uint32_t(-1); a.tlength = uint32_t(-1); a.prebuf = uint32_t(-1); a.minreq = uint32_t(-1);
+        a.fragsize = 480 * 2;   // 10 ms: the microphone late is worse than none
+        int err = 0;
+        pa_simple* in = pa_simple_new(nullptr, "VeyAmux", PA_STREAM_RECORD, nullptr, "Remote Play microphone", &ss, nullptr, &a, &err);
+        if (!in) { std::fprintf(stderr, "Remote Play: no microphone (%s)\n", pa_strerror(err)); s->micOn = false; return; }
+        std::fprintf(stderr, "Remote Play: microphone on\n");
+        int16_t buf[480];
+        while (s->micOn) {
+            if (pa_simple_read(in, buf, sizeof buf, &err) < 0) break;
+            chiaki_opus_encoder_frame(buf, &s->micEnc);
+        }
+        pa_simple_free(in);
+    });
+    return true;
+}
+
+bool microphoneOn() {
+    std::lock_guard l(g_activeM);
+    return g_active && g_active->micOn;
+}
+
+bool gotoBed(std::string& error) {
+    std::lock_guard l(g_activeM);
+    Stream::Impl* s = g_active;
+    if (!s || !s->started) { error = "No Remote Play stream"; return false; }
+    if (chiaki_session_goto_bed(&s->session) != CHIAKI_ERR_SUCCESS) { error = "The console did not take the rest mode request"; return false; }
+    return true;
+}
+uint64_t videoPackets() { return g_videoPackets.load(std::memory_order_relaxed); }
 
 DecodeTest decodeTest(const std::string& file, bool hevc) {
     DecodeTest t;
@@ -785,6 +1060,7 @@ void setController(uint32_t buttons, double lx, double ly, double rx, double ry,
     std::lock_guard c(s->ctrlM);
     ChiakiControllerState st = s->ctrl;
     st.buttons = buttons;
+    if (std::chrono::steady_clock::now() < s->touchClickUntil || s->padButton) st.buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
     st.left_x = axis(lx); st.left_y = axis(ly);
     st.right_x = axis(rx); st.right_y = axis(ry);
     st.l2_state = uint8_t(std::lround(std::clamp(l2, 0.0, 1.0) * 255.0));

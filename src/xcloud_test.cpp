@@ -18,6 +18,8 @@ int main(int argc, char** argv) {
     if (!xcloud::listen(port, token, e)) { std::printf("FAIL listen: %s\n", e.c_str()); return 1; }
     std::printf("%d %s\n", port, token.c_str());
     std::fflush(stdout);
+    // the page's events (its connections, its sound) on stderr
+    xcloud::setStateCallback([](const std::string& j) { if (j.find("\"event\"") != std::string::npos) std::fprintf(stderr, "page: %s\n", j.c_str()); });
     xcloud::Stream s;
     if (!s.open("xc:" + token, e)) { std::printf("FAIL open: %s\n", e.c_str()); return 1; }
     int frames = 0, w = 0, h = 0, fmt = -1;

@@ -40,7 +40,7 @@ VeyAmux udgives kun som AppImage (Flatpak-udgaven er fjernet efter 1.1).
 | DLSS/NGX, NVOF, NVIDIA VFG-DLL, Reflex, NVAPI, AMD HIP-NR (RDNA3) | ❌ Windows/NVIDIA-specifikke |
 | **HDR-capture (P010)** → SDR: BT.2020/PQ → BT.2390-tonemapping med Veyras egne `HdrColor.hlsli`/`HdrToSdr.hlsli` (`shaders/LxP010.hlsl`) | ✅ (testet med syntetisk P010-signal, ikke med kortet) |
 | **VRR-tilstand**: spillets egne billeder i jævn takt + vsync | ✅ (algoritmen simuleret, ikke testet på VRR-skærm) |
-| HDR-videofiler (tonemapping ved filafspilning), HDR-output til skærmen, PS5/Xbox/Moonlight-streaming, undertekster | ❌ ikke portet endnu |
+| HDR-videofiler, HDR-output til skærmen (eksperimentel), Remote Play (PS5/PS4, PC via Moonlight, GeForce NOW, Xbox Cloud), undertekster | ✅ (se afsnittene nedenfor) |
 
 ## Hvad spillet faktisk kører (capture)
 Et capture-kort sender altid sit faste signal (fx 3840×2160 @ 60), uanset hvad konsollen/pc'en renderer. Infolinjen
@@ -379,8 +379,13 @@ Kilde `ps:<konsol-id>` + lydkilde `@ps` (`src/RemotePlay.{h,cpp}`, Qt-delen i `s
 vinduet `qml/RemotePlayDialog.qml`). Protokollen er chiaki-ng v1.10.1's `lib/` (AGPL-3.0, `third_party/chiaki-ng`,
 bygget af `cmake/chiaki.cmake` med system-OpenSSL, libcurl, json-c, miniupnpc, libevent og Opus).
 - **Find:** chiakis discovery-service (UDP-broadcast hvert halve sekund på alle netkort) mens vinduet er åbent.
-- **PSN-konto-ID:** Sonys login-side åbnes i browseren; brugeren indsætter adressen med `code=`. VeyAmux henter token og
-  `user_id` (libcurl) og gemmer de 8 byte little endian som base64 i `ps/accountId`. Et konto-ID kan også indsættes direkte.
+- **PSN-konto-ID:** Sonys login-side åbnes i VeyAmux' egen browser (ungoogled-chromium fra Xbox Cloud, profil
+  `xcloud/psn-profile`) med udvidelsen `xcloud/psn` (manifest, `rules.json` fjerner CSP'en, `psn.js` sender
+  `remoteplay.dl.playstation.net/...?code=`-adressen over den lokale WebSocket, `src/Xcloud.cpp`); vinduet lukker af sig
+  selv. Uden den browser åbnes systemets browser, og brugeren indsætter adressen. VeyAmux henter token og `user_id`
+  (libcurl) og gemmer de 8 byte little endian som base64 i `ps/accountId`. Et konto-ID kan også indsættes direkte.
+  (Spilnavne og covers fra PSN's spilliste er prøvet og fjernet igen i 2.3: Remote Play-login'et på
+  `auth.api.sonyentertainmentnetwork.com` giver ingen session, som `ca.account.sony.com`'s spilliste godtager.)
 - **Registrering:** `chiaki_regist` med PIN-koden fra konsollen; `rp_regist_key` og `rp_key` (morning) gemmes hex i
   `ps/consoles/<id>/` sammen med navn, adresse og target. Login-adgangskoden (4 cifre) gemmes der også.
 - **Vækning:** `chiaki_discovery_wakeup` med regist-nøglen som hex-tal, gentaget hvert 5. sekund, op til 40 s, indtil
@@ -395,7 +400,28 @@ bygget af `cmake/chiaki.cmake` med system-OpenSSL, libcurl, json-c, miniupnpc, l
 - **Controller:** `GamepadInput::padState` (PlayStation-layout: evdev-knapper, D-pad, sticks, analoge triggere,
   DualSense/DS4-touchpadens klik fra dens egen evdev-enhed) → `chiaki_session_set_controller_state`, kun når menuen er
   lukket (ellers en tom tilstand). Rumble fra spillet → `EVIOCSFF`/`FF_RUMBLE` på controllerne.
-- **Ikke med endnu:** forbindelse over internettet (PSN holepunch), mikrofon, gyro og touchpad-bevægelser.
+- **DualSense (PS5):** sessionen forbinder som DualSense (`enable_dualsense`). Trigger-effekter skrives som DualSense-
+  output-rapport på dens hidraw-enhed (USB 0x02, Bluetooth 0x31 med CRC) og nulstilles ved sessionens slutning.
+  Haptik (3 kHz stereo) resamples til 48 kHz og spilles på kanal 3–4 af controllerens USB-lydkort (profil 4.0); over
+  Bluetooth bliver den til rumble som i chiaki-ng. `VEYAMUX_DUALSENSE=0` forbinder som DualShock 4.
+- **Login-kode:** chiaki sender `LOGIN_PIN_REQUEST` med `state_mutex` låst, så `chiaki_session_set_login_pin` kaldes fra
+  en anden tråd (ellers ventede sessionens tråd på sig selv).
+- **Genforsøg:** "already in use" lige efter start prøves igen 4 × 8 s; kommer der ingen videopakker
+  (`rp::videoPackets()`) de første 12 s, startes streamen igen (højst 2 gange). En stream, der fejler, lukkes, og
+  Remote Play-vinduet åbner på fanen med årsagen (`remoteStreamFailed`).
+- **Hviletilstand:** menuens knap kalder `chiaki_session_goto_bed` (`rp::gotoBed`) og lukker streamen; slutningen
+  regnes ikke som fejl (`psResting_`). Remote Play har ingen kommando til at slukke helt.
+- **Over internettet (2.4):** PSN-login'et bærer pc'ens enheds-ID (`chiaki_holepunch_generate_client_device_uid`) i
+  `duid=` og gemmer refresh-token'et (`ps/psnRefresh`, hemmeligt). En konsol, der ikke ses på nettet, nås med
+  chiaki-ng's holepunch: refresh → `list_devices` → `session_init` → UPnP → `session_create` → offer → `session_start`
+  → CTRL-hul; sessionen gives videre i `ChiakiConnectInfo.holepunch_session`. PSN's push-tjeneste går over wss://, og
+  Ubuntus libcurl 8.5 har ikke WebSockets, så curl 8.11.1 bygges statisk ind (`cmake/curl.cmake`).
+- **Controller (2.4):** bevægelse fra DualSense/DS4's hidraw-rapporter (USB 0x01 fra byte 16, BT 0x31 fra 17; DS4 13 /
+  15) eller Steam Decks egen IMU gennem chiakis orientation tracker; touchpad fra Steam Decks pads (hidraw-
+  tilstandsrapport), evdev-touchpads, eller touchskærm/mus på billedet (`src/HidInput.cpp`). Select alene er PS-knappen
+  (slip før 0,4 s = tryk 120 ms, holdt = holdt), sammen med Start aldrig noget. Mikrofonen: standard-input via
+  pa_simple → Opus 48 kHz mono, 10 ms. Haptik til / som rumble / fra og styrke 25–100 %.
+- **Når streamen slutter:** spørg, hviletilstand (lukning og Home lægger konsollen i seng) eller lad den være tændt.
 - **Forsinkelse (F3-overlayet):**
   - **Netværk:** halvdelen af den rundtur, chiakis senkusha-test måler ved start (`session.rtt_us`).
   - **Afkodning:** fra en hel frame er modtaget, til billedet er afkodet (glidende gennemsnit).
@@ -404,6 +430,60 @@ bygget af `cmake/chiaki.cmake` med system-OpenSSL, libcurl, json-c, miniupnpc, l
     video-callbacken.
   - **Konsollens indkodning** kan ikke måles og vises som "+ konsol ~8 ms".
 - Fejlsøgning: `VEYAMUX_PS_LOG=1` viser hele chiakis log.
+
+## Moonlight (Sunshine)
+Kilde `ml:<host-id>` (`src/Moonlight.{h,cpp}`, `src/PlayerBridgeMoonlight.cpp`, fanen *PC (Moonlight)*).
+moonlight-common-c (GPL-3.0, med enet og nanors) er vendoret og bygges statisk. Parring, serverinfo, app-listen,
+launch/resume og cancel er VeyAmux' egen GameStream-klient (libcurl + OpenSSL, efter moonlight-qt): en selvsigneret
+klientidentitet, PIN-koden tastes i Sunshine, og HTTPS fastlåses til værtens certifikat fra parringen. Billedet
+afkodes med VA-API eller software til NV12 / P010 (HDR) og går samme NetStream-vej som Remote Play; Opus-lyd,
+controller, rumble og DualSense-triggere tilbage fra værten. 720p–4K, 30–120 fps. App-ens box art (`appasset`)
+gemmes til *Fortsæt med at spille*. `tests/moonlight_mock.py` spiller Sunshines side; CI kører
+`veyamux-moonlight-test` mod den.
+
+## GeForce NOW (OpenNOW)
+Kilde `gfn:<session>` (`src/Gfn.{h,cpp}`, `src/GfnAddon.cpp`, `src/PlayerBridgeGfn.cpp`). Tilføjelsen (OpenNOW v1.0.6's
+`opennow-core` og native streamer med FFmpeg, LGPL) bygges af `scripts/build-opennow-addon.sh` og udgives som
+pre-release `opennow-addon-<n>`; VeyAmux henter den på opfordring og tjekker SHA-256 og manifest.
+- **Kernen** kører som børneproces (protokol 6, newline-JSON): device-code-login, biblioteket (følger cursoren gennem
+  alle sider, højst 3000 spil), `catalog.launch.inspect`, `session.create` (kvitteres, ellers sletter NVIDIA pladsen
+  efter 10 s), `session.poll` gennem køen, `streamer.prepare` og `session.stop`, når streamen lukkes. En session, der
+  allerede kører på kontoen, kan fortsættes eller afsluttes.
+- **Reklamer (gratis-niveau):** en reklame i køen afspilles i VeyAmux' egen afspiller (`adMediaFiles`, kun HTTPS) og
+  meldes med `session.ad.report` (start, pause/genoptag, slut, annullér) som OpenNOW's `QueueAdPlayback`.
+- **Streameren** indlæses med `dlopen` og får sin egen Vulkan-enhed (`VK_LOADER_LAYERS_DISABLE=~implicit~` omkring
+  `vkCreateDevice`, så lsfg-vk m.fl. ikke hægter sig på). Hvert billede optages i en tekstur, kopieres til hukommelsen
+  og går NetStream-vejen. Streameren spiller selv lyden; padden sendes som Xbox-controller. HDR vises som SDR.
+- Fejlsøgning: kernens og streamerens stderr går i debug-loggen (`geforcenow-streamer.log` i rapporten).
+
+## Xbox Cloud (Better xCloud i ungoogled-chromium)
+`src/Xcloud.{h,cpp}`, `src/PlayerBridgeXcloud.cpp`, udvidelsen `xcloud/extension` (`veyamux.js`, `rules.json`). VeyAmux
+henter den officielle portable ungoogled-chromium 154.0.8037.57-1 (SHA-256 tjekket) på opfordring. Udvidelsen indlæser
+Better xCloud v6.7.13 (MIT) og en bro i `xbox.com/play`:
+- **Bro:** lokal WebSocket med port og token pr. start (`config.js`); xbox.com's CSP fjernes med declarativeNetRequest,
+  og siden genindlæses én gang pr. token, hvis den nåede at blive indlæst før reglerne. Beskeder: `state`, `event`,
+  `needSignIn`, `signedIn`. Broens `console.info("veyamux: ...")`-linjer læses fra chromiums `--enable-logging=stderr`.
+- **Billede:** browseren kører headless og optager sin egen fane (`--auto-accept-this-tab-capture`) som I420.
+- **Login:** én knap. Beder Xbox om login, åbnes et synligt vindue med samme profil; når kontoen er inde, lukkes det,
+  og streamen startes igen (én gang pr. start).
+- **Controller:** en virtuel gamepad meldes til siden ved indlæsning; i et spil går input direkte i
+  `BX_EXPOSED.inputChannel`. Tal formateres i hånden (en dansk decimalkomma fik siden til at kaste alle beskeder væk).
+  Strømmenuens greb skjules med CSS; Xbox/PS-knappen åbner menuen.
+- **Box art:** sidens `og:image`, ellers Microsofts katalog
+  (`displaycatalog.mp.microsoft.com/v7.0/products?bigIds=...`: Poster > BoxArt > BrandedKeyArt > TitledHeroArt).
+- Browseren arver ikke VeyAmux' lsfg-vk-profil, MangoHud eller vkBasalt. `tests/run_xcloud_test.sh` tester broen mod
+  en lokal stand-in-side.
+
+## Fortsæt med at spille (Remote Play)
+`remote/recent` i QSettings (JSON): `rememberRemote` ved start, `updateRemote` (et tomt billede overskriver ikke et
+gammelt), `resumeRemote` starter tjenesten igen. Startskærmen fletter dem med spillene efter `at` og viser et
+tjeneste-ikon (`qml/icons/svc-*.svg`). Lukkes en stream fra menuen (`stopSource`, `userClosing_`), afsluttes den også
+hos tjenesten (Moonlight quitApp, GFN `session.stop`, Xbox-browseren lukkes).
+
+## Steams skærmtastatur
+Under Steam (Steam-miljøvariabler eller gamescope) åbner **X** `steam://open/keyboard?XPosition&YPosition&Width&Height&Mode=0`
+med tekstfeltets plads, så Steam holder det fri. Det skrevne vises også i en linje øverst i vinduet. Steam har
+controlleren, mens tastaturet er åbent: VeyAmux ignorerer knapperne, til feltet mister fokus.
 
 ## Medier (Jellyfin, Plex, egne mapper)
 `src/MediaLibrary.{h,cpp}` (kontekst-egenskaben `media`), siden er `qml/Library.qml` (fælles med Spil).
@@ -759,3 +839,217 @@ Licens: GPL-3.0 (som det oprindelige Veyra-NRVideo, som VeyAmux bygger på). Tre
 
 Testværktøjer i build-mappen: `veyamux-upscale-test <shaders> <in.rgba> <w> <h> <frames> <out.rgba> sgsr|fsr|fsr1|nis [skala]` (hele forbedringskæden, til
 PSNR-sammenligning af opskaleringsmetoderne; `VEYAMUX_TEST_NR=tilstand,styrke` slår støjreduktion til).
+
+## Startskærmens baggrunde og musik (2.4)
+- **Baggrunde:** `shaders/qt/themebg.frag` (Code, Inferno, Retro) tegnes i et lag i halv opløsning; Vice er
+  `shaders/qt/vicebg.frag` i fuld størrelse over brugerens eget billede (`assets/vice`, fra 2.4.2 en neongade):
+  gaden uden palmer (malet til bag dem med LaMa), samme gade med alle skilte slukket (`vice-off.jpg`: hvert rør som
+  mørkt glas, og rørets lys på væggen omkring fjernet), et kort over skiltene (`vice-signs.png`, nearest: R = skilt
+  1–9, G = rør 1–15, ×16) og palmerne i tre lag fra fjern til nær (`vice-palms0..2.png`). Hver palme har sin stamme
+  (fod og top) i shaderen; et pixel i et lag tilhører den nærmeste palme i laget. Forskydningen: stammen bøjer
+  `T·t²·s` (T = 3,5 % af stammens længde, t = højden op ad stammen), kronen drejer 0,05 rad om stammens top med
+  vinden 0,35 s før. Skiltene: hvert sit ur (6–12 s); i 6 af 10 runder et hak (hele skiltet, under 1 s), ét rør der
+  flimrer for sig selv (1–3 s) eller skiltet slukket et øjeblik med hak, når det tænder igen. En timer på 33 ms kører
+  kun, mens startskærmen ses og vinduet er fremme; intet med Qt's software-renderer. Slås fra under *System*
+  (`ui/animBg`).
+- **Musik:** `src/StartMusic.cpp` afkoder `assets/music/nexus3.opus` (Opus 64 kbit/s) fra hukommelsen med FFmpeg og
+  spiller den med PulseAudio på sin egen tråd: 3 s fade ind, højst 10 % lydstyrke, i loop, pause (0,8 s fade ind igen)
+  når noget afspilles. `ui/music`.
+
+## Streamingtjenester (2.4)
+Netflix, Prime Video, Disney+ og HBO Max på *Medier*-siden (`src/PlayerBridgeWeb.cpp`). Tjenestens side kører i VeyAmux'
+browser (ungoogled-chromium, egen profil) uden vindue; fanens billede og lyd kommer over Xbox Cloud-fanebroen
+(`web:`-kilde, `xcloud/web/tabcast.js`). Input sendes tilbage som betroet browser-input over Chromiums DevTools-rør
+(`--remote-debugging-pipe`, fd 3/4): mus/touch, tastatur, controlleren som taster. Widevine sendes aldrig med: brugerens
+egen kopi (Chrome, Chromium, Brave, Firefox, Flatpaks) kopieres til browserens `WidevineCdm`. Billede og lyd fra en
+streamingtjeneste optages, gemmes, streames, sendes til OBS eller screenshottes aldrig.
+
+## Programmenuen (2.4.1)
+*System → Tilføj til programmenuen* skriver `~/.local/share/applications/veyamux.desktop` (Debug: `veyamux-debug.desktop`)
+med AppImage'ens sti (`$APPIMAGE`) i `TryExec` og `Exec` (i anførselstegn, `%F`) og logoet som ikon i
+`~/.local/share/icons/hicolor/scalable/apps/`. Filen er mærket `X-VeyAmux-Managed=true`; peger den ikke længere på
+AppImage'en (flyttet eller omdøbt), skrives den om ved start. Et menupunkt fra Gear Lever, appimaged eller
+AppImageLauncher, hvis `Exec` peger på samme AppImage, tæller som "i menuen". `update-desktop-database` køres, når det
+findes. Test: `VEYAMUX_TEST_APPMENU=add|remove|check` skriver `inAppMenu=0/1` og afslutter.
+
+## Installer-filen (VeyAmux-Installer.desktop)
+`packaging/VeyAmux-Installer.desktop` følger med hver udgivelse. `Exec` er `bash -c "<script>"` (escapet efter
+desktop-entry-specen; GLib's parser giver præcis scriptet tilbage). Scriptet henter `releases/latest/download/`
+`VeyAmux-x86_64.AppImage` til `~/Applications` (som `.part`), sammenligner dens SHA-1 med `SHA-1:`-linjen i `.zsync`,
+flytter den på plads, gør den kørbar og starter den med `--install` (løsrevet med `setsid`). `--install` lægger VeyAmux
+i programmenuen og i Steam (Steam lukkes og startes igen) og fortsætter så som normalt. Ældre versioner ignorerer
+`--install`. Terminal=true, så man ser hentningen og en eventuel fejl.
+
+## afmf-linux (kun i Debug's menu, til test)
+Frame generation-tilstand 6 bruger [afmf-linux](https://github.com/serialexperimentslainnnn/afmf-linux) 1.3.1, et
+Vulkan-lag (`VK_LAYER_AFMF`, MIT, med AMD's FidelityFX optical flow, MIT). VeyAmux' build henter den på et fast commit
+(`cmake/afmf.cmake`, slås fra med `-DVEYAMUX_BUNDLE_AFMF=OFF`) og lægger den i `share/veyamux/vklayer/afmf` med sit
+eget eksplicitte manifest (relativ `library_path`). Ved start, når tilstanden er valgt:
+- er afmf-linux installeret på systemet (en `*.json` med `VK_LAYER_AFMF` i Vulkans lagmapper), bruges den: `AFMF_ENABLE=1`;
+- ellers den medfølgende: dens mappe føjes til `VK_ADD_LAYER_PATH`, og laget slås til ved navn på Qt's Vulkan-instans
+  (efter VeyAmux' egen low-latency-lag), mens `DISABLE_AFMF=1` holder et evt. implicit lag ude.
+Ellers altid `DISABLE_AFMF=1`, også for browseren, GeForce NOW-tilføjelsen og UI-proben. Lossless Scaling er slået fra
+imens (`DISABLE_LSFGVK=1`), og VeyAmux' egen frame generation kører ikke. Skift til eller fra kræver genstart. Samme
+nedbrudsvagt som lsfg-vk (`afmf/launching`, `afmf/disabledAfterCrash`, ryddes efter 8 s), og ikke i VeyAmux' egen
+gamescope (`VEYAMUX_AFMF=0`). `AFMF_LOG=2` får laget til at skrive, hvad det gør. Testet her med lavapipe, både
+installeret og medfølgende: laget hægter sig på VeyAmux' swapchain og genererer billeder.
+
+## Frame generation: måling og egne mellembilleder (Debug)
+`FsrFrameGen` kan lave mellembilleder på tre måder (`EnhanceSettings::fgInterp`, i Debug under *Frame gen.* →
+*Mellembilleder*): 0 AMD FSR 3.1.6's frame interpolation, 1 afmf-linux' interpolering porteret til HLSL
+(`shaders/LxAfmf.hlsl`: FidelityFX optical flow pr. 8×8-blok, begge billeder flyttet halvvejs og midlet, nuværende pixel
+hvor de er uenige, HUD-pixels bevaret, ingen bevægelse over 128 px eller efter sceneskift), 2 VeyAmux' egen
+(`shaders/LxInterp.hlsl`). Benchmarket måler alle tre.
+
+VeyAmux' egen (variant 3, `VEYAMUX_FG_VARIANT`): det tætte sub-pixel-felt fra `MotionEstimator`, fixpunkt-søgning efter
+bevægelsen af det, der står ved pixlen halvvejs (`v = B(y − v/2)`, 3 skridt). Derefter konkurrerer feltets vektor, feltets
+vektorer 6 px til hver side og FidelityFX optical flows blokvektor (egen blok og fire naboer) om, hvem der bedst forklarer
+pixlen: begge billeder flyttet halvvejs og sammenlignet over 3×3 (bilateral matching; feltet foretrækkes lidt,
+`VEYAMUX_FG_SIGMA` = 0,9). Så: gennemsnit hvor de to sider er enige, ellers den side hvis felt passer; ensidet ved
+billedkanten; HUD-pixels bevaret. Varianter 1 og 2 (også et felt den anden vej, `MotionEstimator::recordReverse`, og
+round-trip-tjek for okklusion) gav intet og koster dobbelt; variant 0 er feltet alene.
+
+`veyamux-fg-test <shaderDir> [abyssal | raw:fil:BxH]` er en hold-out-test: af en 60 fps-sekvens får hver metode kun hvert
+andet billede og laver det imellem, som sammenlignes med det rigtige (PSNR over hele billedet og over den del, der
+bevæger sig), med GPU-tid pr. billede; plus "blend" og "repeat" som reference. `--save` gemmer sekvensen, `--methods`
+vælger metoder, `--dump` gemmer et billede pr. metode. Første tal (640×360, software-GPU, PSNR / bevægelig del):
+
+| | Demo (svømmer og drejer) | Sidescroller (parallakse, bold, HUD) |
+|---|---|---|
+| FSR 3.1.6 | 31,97 / 28,95 dB | 25,52 / 24,21 dB |
+| afmf-linux | 29,43 / 26,47 dB | 21,83 / 20,00 dB |
+| VeyAmux (variant 3) | 32,22 / 29,20 dB | 26,52 / 25,20 dB |
+| blend / repeat | 23,70 / 21,69 dB | 18,06 / 15,95 dB |
+
+Med brugerens egne 60 fps-optagelser (960×540, to stykker á 48 billeder pr. spil, PSNR over hele billedet) efter
+Catmull-Rom-sampling op til 8 px bevægelse (`VEYAMUX_FG_SHARP`, `VEYAMUX_FG_SHARPMAX`):
+
+| | Gran Turismo | Tredjepersons-skydespil | Mørkt 2D-spil (skov) |
+|---|---|---|---|
+| FSR 3.1.6 | 28,11 / 31,12 dB | 25,92 / 30,68 dB | 56,29 / 52,24 dB |
+| afmf-linux | 27,21 / 29,04 dB | 24,46 / 28,51 dB | 53,76 / 42,49 dB |
+| VeyAmux | 28,38 / 31,26 dB | 26,49 / 30,76 dB | 56,21 / 51,62 dB |
+| blend | 26,22 / 27,70 dB | 22,71 / 25,87 dB | 53,95 / 40,34 dB |
+
+**GPU-tid (RX 9070 XT, 4K, Debug 2.4.198):** FSR 3.1.6 9,29 ms, afmf-linux 3,51 ms, VeyAmux 9,28 ms pr. genereret
+billede. Fordelt (anti-flicker-rækken ≈ bevægelsesestimatet alene): optical flow ~3 ms, tæt felt ~3,9 ms, selve
+mellembilledet ~2,4 ms. Derfor:
+- Optical flow køres for VeyAmux på en halv-størrelse kopi over 1920 px bredde (eget `FfxOpticalflowContext`,
+  `LxDownscale` foran; blokkene bliver 16×16 billedpixels, vektorerne ×2): en fjerdedel af prisen
+  (`VEYAMUX_FG_OFHALF`: 1 standard, 0 aldrig, 2 altid).
+- Det tætte felt estimeres højst ned til ~1000 px bredde og opsamples derfra (`MotionEstimator::setFinestLevel`; 1080p
+  og 1440p i halv, 4K i kvart opløsning; `VEYAMUX_FG_FINEST`). Kandidatsøgningen retter pr. pixel bagefter.
+- Kandidaternes match måles med 5 samples (centrum + 4 diagonaler) i stedet for 3×3 (`VEYAMUX_FG_PATCH` 1), og en
+  pixel hvis feltvektor allerede matcher godt (sum ≤ 0,5, `VEYAMUX_FG_EARLY`) prøver ikke de andre: shaderen koster ca.
+  en tredjedel.
+- Benchmarket skriver nu frame generations tre dele hver for sig (optical flow / tæt felt / mellembillede) i rapporten
+  og som `fg_flow_ms`, `fg_motion_ms`, `fg_interp_ms` i CSV'en (`FsrFrameGen::partSums`, egen `GpuTimer`);
+  `veyamux-fg-test` viser det samme.
+
+Kvaliteten på klippene (24 billeder pr. stykke, med de billigere indstillinger tvunget på selv ved 960×540, dvs. hårdere
+end 4K får dem) falder højst ~0,2 dB; uden tvang er tallene uændrede. Forsøg der ikke gav noget: kandidater fra et
+groft niveau af det tætte felt i stedet for optical flow (variant 4: −0,3–0,6 dB på skydespillet), sidste billedes
+bevægelse som kandidat, flere/fjernere feltnaboer (mere støj i valget).
+
+**Debug 2.4.199 på RX 9070 XT (4K):** VeyAmux 3,28 ms (optical flow 0,87 / tæt felt 1,24 / mellembillede 0,88),
+afmf-linux 3,35 ms, FSR 3.1.6 9,23 ms (2,75 / 2,78 / 3,40). Til skærm: VeyAmux og afmf 22,7 ms, FSR 29,0 ms. FSR bruger
+127 % af en 120 fps-frame ved 4K, VeyAmux 39 %.
+
+**Kvalitet efter 2.4.199:**
+- Blanding: de to sider midles nu, medmindre de er meget uenige (absolut gulv 1,0 i uenighedsmålet,
+  `VEYAMUX_FG_FLOOR`; før 0,05, som i mørke scener fik næsten alt til at vælge én side). En per-pixel-orakeltest
+  (bedste af nuværende / forrige / gennemsnit mod facit) viste, at gennemsnittet er tæt på det bedste, der kan nås
+  med det felt; valget af side ved uenighed betyder næsten intet for PSNR, men holder dobbeltkonturer væk ved store
+  forskelle.
+- Lanczos-2 med præcise loads (`VEYAMUX_FG_SHARP` 2; 3 = Lanczos-3, 1 = Catmull-Rom) for bevægelse under 8 px.
+- Resultat (24 billeder pr. stykke, PSNR): Gran Turismo 32,06 / 32,47 (FSR 31,52 / 32,15), skydespil 26,77 / 31,57
+  (FSR 25,51 / 31,12), skov 58,11 / 52,05 (FSR 57,84 / 52,37).
+- Skovspillets ene stykke: FSR's forspring kommer fra pixels der står stille (58 % af billedet), hvor FSR's billede er
+  blødere end det rigtige (Laplace-energi 1,2 mod facit 1,8; VeyAmux 2,1). Det blødere billede rammer videoens
+  komprimeringsstøj bedre i PSNR, men er ikke mere korrekt; VeyAmux holder detaljen.
+- Et lille netværk oven på mellembilledet (trænet på brugerens klip, testet på andre stykker) gav intet eller
+  værre (skov −3,6 dB) og er droppet: det skal også køre på maskiner uden matrix-enheder.
+
+**2.5: VeyAmux' egen frame generation er standard, FSR 3.1.6 frame generation fjernet.** `FrameGenMode::VeyAmux` (7) er
+standard (også for brugere uden indstilling) og findes i alle builds; mode 5 (FSR 3.1.6 2×) bliver til 7 ved indlæsning
+og i `setFrameGenMode`. FSR-vejen (`FsrFrameGen::kFsr`) er kun tilbage som reference i Debug-benchmarket. 2×–4×
+(`enh/fgMult`) i alle builds; afmf-linux og mellembillede-sammenligningen kun i Debug. MihawkGen-valget (`enh/fgNeural`)
+findes i alle builds siden 2.5.1, med 1 (VeyAmux + MihawkGen) som standard: brugeren fandt det mindst støjende. Begrundelse (Debug 2.4.203, RX 9070 XT, 4K, spil 30 fps): FSR 7,07 ms / 26,8 ms til skærm / jitter 3,39 ms mod
+VeyAmux 2× 2,86 ms / 22,5 ms / 2,38 ms; 3× 3,71 ms, 4× 4,57 ms. Ved 4K60 (2.4.199) brugte FSR 9,2 ms pr. billede (mere
+end 120 fps' 8,3 ms). Kvalitet: se tabellerne ovenfor (VeyAmux foran i fem af seks klip).
+
+**MihawkGen (`third_party/mihawkgen`; standard som *VeyAmux + MihawkGen* siden 2.5.1):** PS5 MihawkGen af Mihawk (GPL-3.0-or-later): et lille netværk (432.308
+parametre, 1,7 MB) der fra to billeder alene giver et flow til hvert billede ved tiden t og en blandingsmaske, i 288 linjer
+(512×288 ved 16:9); kun sidste trin kører i fuld opløsning. Almindelige Vulkan compute-shadere (ingen matrix-enheder).
+Shaderne er oversat fra deres GLSL med glslangValidator. Ændringer for VeyAmux: `FG_INPUT_LAYOUT` (GENERAL) og
+`fg_frame_pair::field_only` + `fg_context_neural_field()` (flow og maske uden sidste trin). Valg under VeyAmux:
+*Mellembilleder* (`enh/fgNeural`): 0 VeyAmux alene, 1 VeyAmux + MihawkGen (netværket kører pr. mellembillede; i
+`LxInterp` vægtes MihawkGen's billede — begge billeder læst langs dets flow, blandet med dets maske — ind efter hvor godt
+hver af de to bevægelser forklarer pixlen over 5 punkter, blødhed 0,4; `VEYAMUX_FG_MHMODE`), 2 MihawkGen alene
+(`FsrFrameGen::kMihawk`). Målt på brugerens klip (960×540, PSNR):
+
+| 2× | VeyAmux | MihawkGen | VeyAmux + MihawkGen |
+|---|---|---|---|
+| Gran Turismo | 32,06 / 32,47 | 30,63 / 31,27 | 32,24 / 32,67 |
+| Skydespil | 26,77 / 31,57 | 26,78 / 31,31 | 27,13 / 31,78 |
+| Skov | 58,11 / 52,05 | 57,96 / 50,98 | 58,25 / 52,07 |
+
+3× (`--mult 3`, andet stykke): Gran Turismo 29,91 / 28,75 / 30,03, skydespil 28,71 / 28,70 / 29,02, skov 49,69 / 45,27 /
+49,23. Andre forsøg: MihawkGen's flow som kandidat i søgningen alene gav +0,06 dB (søgningen vælger det sjældent);
+et rent gennemsnit af de to billeder +0,6 dB på skydespillet men −0,4 på Gran Turismo (og blødere). Netværket alene
+taber, fordi det finder bevægelsen i 288 linjer; VeyAmux' felt er finere. GPU-tiden skal måles på rigtigt kort.
+
+**VeyAmux som eget valg (Debug):** `FrameGenMode::VeyAmux` (7) i *Frame gen.*-menuen under "VeyAmux" — samme vej som FSR 3.1.6 (`fsrFg()`), med VeyAmux' egen interpolation og 2×–4× (`enh/fgMult`). I almindelige builds bliver 7 til 5 indtil videre. Mellembillede-valget under FSR 3.1.6 er tilbage som sammenligning.
+
+**3× og 4× (VeyAmux, Debug: *Billeder pr. rigtigt billede*, `enh/fgMult`):** `FsrFrameGen::setExtraOutputs` giver
+interpolationen to/tre udgange på samme felt og flow; shaderen har en tid `tf` (0 = forrige, 1 = nuværende;
+indhold ved p er til tiden tf ved p + (1 − tf)v, den nærmeste side vægtes mest). `EnhanceChain` viser det første
+mellembillede straks, de næste via `recordShowReal` (HUD lock lægges på, når de vises) og det rigtige til sidst;
+`LiveVulkan` fordeler dem jævnt over billedintervallet. Antallet begrænses til skærmens opdatering
+(`setFgMultLimit`: 60 fps × 3 kræver 180 Hz). Benchmarket har trin for 3× og 4×. `veyamux-fg-test --mult 3|4` tester
+med hvert 3./4. billede (dvs. et spil på 20/15 fps, sværere end 60 → 180):
+
+| `--mult` | Gran Turismo | Skydespil | Skov |
+|---|---|---|---|
+| 3 VeyAmux / blend | 26,98 / 29,91 mod 25,41 / 26,92 | 23,01 / 28,71 mod 21,81 / 25,23 | 55,53 / 49,69 mod 52,30 / 38,24 |
+| 4 VeyAmux / blend | 25,75 / 28,71 mod 24,69 / 26,23 | 21,65 / 27,86 mod 21,49 / 24,80 | 54,08 / 47,45 mod 50,64 / 36,77 |
+
+**2.5.1: HUD-låsen i VeyAmux' egen interpolation.** Før holdt `LxInterp` enhver pixel fast, der var uændret (≤ 1/255)
+mellem de to rigtige billeder. På hurtig bevægelse over fine mønstre (tapetstreger, løv) er mange enkeltpixels
+tilfældigt ens i begge billeder, og de blev vist som mørke/lyse prikker. Nu kører `LxStatic` mode 0 også på VeyAmux-vejen
+(tæller pr. pixel hvor mange billeder i træk den er uændret, kun pixels med tekstur), og `LxInterp` (t8 `stable`) låser en
+pixel når tælleren ≥ `kStaticFrames` (6), eller når den er uændret nu og en talt pixel ligger højst 4 px væk (det flade
+indre af tykke HUD-streger). Tælleren nulstilles ved reset. Brugerens klip (1080p-udsnit): prikker 639/729/983/816 →
+117/217/425/85; en fast tekst over billedet står stille når den er lært; PSNR på de seks klip uændret eller bedre
+(skov 52,0 → 53,3 dB).
+
+**Lyspistoler (arkade).** `Game::lightgun` (indstilling `games/<system>/lightgun`, standard til; `.../crosshair` viser
+markøren som sigtekorn). Efter indlæsning sætter `Libretro.cpp` spiller 1 og 2 til kernens lyspistol-enhed (fra
+`SET_CONTROLLER_INFO`, FBNeo: `RETRO_DEVICE_LIGHTGUN`); navngiver kernens `SET_INPUT_DESCRIPTORS` derefter en lyspistol
+for den port, er spilleren en pistol, ellers sættes den tilbage til joypad (spil uden pistol, eller kun én). (Rettet
+samtidig: `SET_INPUT_DESCRIPTORS` og `SET_CONTROLLER_INFO` faldt før igennem til `SET_MEMORY_MAPS` og blev læst som et
+hukommelseskort.) `RETRO_DEVICE_LIGHTGUN`: `SCREEN_X/Y` −0x7fff..0x7fff over spillets billede, `IS_OFFSCREEN` uden for
+billedet eller med reload (skud uden for skærmen, sådan lader de fleste pistolspil om), `TRIGGER`, `RELOAD`, `AUX_A/B/C`
+(også controllerens A / B / Y), `START`/`SELECT` (også tastatur og controller), d-pad fra controlleren. Tastaturet i
+arkadespil: 1 / 5 start / mønt for spiller 1, 2 / 6 for spiller 2 (`setKeys` bit 16-31). Kilder: vinduets markør
+(QML `retroGunMouse`, venstre/højre/midter/tilbage/frem) som spiller 1, eller `LightGun.cpp`: evdev-enheder med absolut
+X/Y og BTN_LEFT, ikke touchscreen/touchpad/tablet/controller (INPUT_PROP_DIRECT, BTN_TOUCH, BTN_TOOL_*, BTN_SOUTH);
+spiller efter første aftræk; skærmkoordinater omregnes med billedets plads på skærmen (`setGunView`, QML hvert sekund).
+Når en evdev-pistol har en spiller, ignoreres vinduets markør. Delt hukommelse: `gunPos[2]`, `gunBtn[2]`, `infoGuns`.
+Test: `tests/gun_core.c` i `veyamux-retro-test` (position, aftræk, reload, start; i underprocessen).
+
+**Sinden-kant.** `games/<system>/gunBorder` 0-3: en hvid kant på 1 / 2 / 3 % af skærmhøjden (Sindens egen software og
+OpenSinden bruger 2 %) om hele vinduet i pistolspil (`retroGuns != 0`), z 50 over billedet. Pistolens software regner
+kantens inderside om til hele skærmen, så VeyAmux skal være i fuld skærm; knapperne (venstre / højre / midter, tasterne
+1 / 5 og 2 / 6) er Sindens standard og virker uden ændringer.
+
+**Controller (2.5.2-arbejde).** X / Y efter mærkat: xpad, Steam Inputs virtuelle pad og Steam Deck sender X som
+BTN_X = BTN_NORTH og Y som BTN_Y = BTN_WEST; Sony og Nintendo efter placering. `Gamepad.cpp` bytter NORTH / WEST for
+andre leverandører end 0x054c og 0x057e (`Pad::labelXY`), så X (venstre knap) altid er "x" / Square (tastaturet åbner på
+X). Steams tastatur åbnes med feltet = linjen øverst (`kbEcho`), så det altid lægger sig nederst. `padNav`: første tryk
+viser kun ringen; start på sidste sted i skærmen / fanen (`remembered`), ellers `objectName: "padFirst"` (genoptag-knap,
+første kort) eller første indstilling i menuens indhold (`Menu.inContent`); retning: først kontroller på linje
+(overlappende på tværs, nærmeste kant), ellers nærmeste i vinkel; venstre / højre for enden af en række går videre i
+læserækkefølge. Startskærmens dele kan slås fra (`ui/hidden`: capture, remote, games, media, demo). Tekst: hint-farverne
+(`muted`, `dim`) lysere i alle fire temaer (dim mindst 5,6:1 mod panelet), skriftstørrelser 12 → 13, 13 → 14,
+fanernes navne 14. Abyssal Gardens tastevejledning ligger over bundbjælken (`bottomBar.height + 12`).

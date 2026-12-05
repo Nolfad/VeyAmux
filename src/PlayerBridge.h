@@ -19,6 +19,7 @@
 #include "LowLatency.h"
 #include "LosslessScaling.h"
 #include "MediaEngine.h"
+#include "StartMusic.h"
 #include "ObsStream.h"
 #include "Recorder.h"
 #include "AudioMeter.h"
@@ -44,6 +45,11 @@ class ScreenTiming;
 class PlayerBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool hasMedia READ hasMedia NOTIFY mediaChanged)
+    Q_PROPERTY(bool musicOn READ musicOn WRITE setMusicOn NOTIFY musicChanged)   // the start music
+    Q_PROPERTY(bool animatedBackground READ animatedBackground WRITE setAnimatedBackground NOTIFY musicChanged)
+    // the start screen's parts turned off in System (no capture card, no interest in films, ...): "capture", "remote",
+    // "games", "media", "demo"
+    Q_PROPERTY(QStringList startHidden READ startHidden NOTIFY startHiddenChanged)
     // VeyAmux Debug (PlayerBridgeDebug.cpp): the Debug tab, the full report and the benchmark
     Q_PROPERTY(bool debugBuild READ debugBuild CONSTANT)
     Q_PROPERTY(QString buildInfo READ buildInfo CONSTANT)
@@ -64,7 +70,19 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(bool demoAvailable READ demoAvailable CONSTANT)
     Q_PROPERTY(bool demoActive READ demoActive NOTIFY mediaChanged)
     Q_PROPERTY(bool retroActive READ retroActive NOTIFY mediaChanged)   // a game from the Games page runs
+    Q_PROPERTY(bool retroTouch READ retroTouch NOTIFY mediaChanged)     // its console has a touchscreen (Nintendo DS)
+    Q_PROPERTY(double pictureAspect READ pictureAspect NOTIFY mediaChanged)   // the source's picture, width / height
     Q_PROPERTY(int retroDiscs READ retroDiscs NOTIFY retroDiscChanged)  // discs of the game (0/1: one)
+    // arcade: light guns (players 1 and 2 as guns in the games that have them, kept per system), whether the pointer
+    // shows as a crosshair, and the running game's gun players (bit 0 player 1, bit 1 player 2)
+    Q_PROPERTY(bool retroArcade READ retroArcade NOTIFY mediaChanged)
+    Q_PROPERTY(bool retroLightgun READ retroLightgun WRITE setRetroLightgun NOTIFY retroOptionsChanged)
+    Q_PROPERTY(bool retroCrosshair READ retroCrosshair WRITE setRetroCrosshair NOTIFY retroOptionsChanged)
+    // the white border a Sinden light gun's camera aims by, around the screen in gun games: 0 off, 1-3 thin / medium /
+    // thick (1 / 2 / 3 % of the screen's height; Sinden's own software uses 2 %)
+    Q_PROPERTY(int retroGunBorder READ retroGunBorder WRITE setRetroGunBorder NOTIFY retroOptionsChanged)
+    Q_PROPERTY(int retroGuns READ retroGuns NOTIFY retroGunsChanged)
+    Q_PROPERTY(QString retroGunInfo READ retroGunInfo NOTIFY retroGunsChanged)   // the guns found, or how to get two
     // run-ahead (0-2 frames) and rewind for the running game's system
     Q_PROPERTY(int retroRunAhead READ retroRunAhead WRITE setRetroRunAhead NOTIFY retroOptionsChanged)
     Q_PROPERTY(bool retroRewind READ retroRewind WRITE setRetroRewind NOTIFY retroOptionsChanged)
@@ -150,6 +168,10 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(bool lsfgActive READ lsfgActive NOTIFY lsfgChanged)
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY lsfgChanged)
     Q_PROPERTY(int lsfgMultiplier READ lsfgMultiplier NOTIFY lsfgChanged)
+    // afmf-linux (frame generation mode 8): "active", "restart" (chosen, VeyAmux must start again), "ready", "noLayer",
+    // "noVulkanUi", "crashed"
+    Q_PROPERTY(QString afmfState READ afmfState NOTIFY lsfgChanged)
+    Q_PROPERTY(QString afmfLayer READ afmfLayer NOTIFY lsfgChanged)
     // lsfg-vk 2 install (when only lsfg-vk 1 is found): "" / "busy" / "done" / "error", and the text to show
     Q_PROPERTY(QString lsfgInstall READ lsfgInstall NOTIFY lsfgChanged)
     Q_PROPERTY(QString lsfgInstallText READ lsfgInstallText NOTIFY lsfgChanged)
@@ -197,6 +219,10 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(bool lowLatency READ lowLatency WRITE setLowLatencyOn NOTIFY enhanceChanged)
     Q_PROPERTY(QString lowLatencyMethod READ lowLatencyMethod NOTIFY enhanceChanged)   // set after the window exists (main.cpp)
     Q_PROPERTY(bool hudLock READ hudLock WRITE setHudLock NOTIFY enhanceChanged)
+    // VeyAmux Debug: which in-between frames FSR frame generation makes (0 FSR 3.1.6, 1 afmf-linux's, 2 VeyAmux's own)
+    Q_PROPERTY(int fgInterp READ fgInterp WRITE setFgInterp NOTIFY enhanceChanged)
+    Q_PROPERTY(int fgMult READ fgMult WRITE setFgMult NOTIFY enhanceChanged)
+    Q_PROPERTY(int fgNeural READ fgNeural WRITE setFgNeural NOTIFY enhanceChanged)
     // the desktop has VRR on for a screen while Lossless Scaling is chosen: lsfg-vk 2 cannot pace its frames then
     Q_PROPERTY(bool lsfgVrrWarning READ lsfgVrrWarning NOTIFY lsfgChanged)
     // frame generation asks for more pictures than the screen shows (30 fps x 3 on a 60 Hz screen): its text, or empty
@@ -257,10 +283,28 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(QString psBusy READ psBusy NOTIFY psChanged)          // what is running ("" = nothing)
     Q_PROPERTY(QString psMessage READ psMessage NOTIFY psChanged)    // the last error / result
     Q_PROPERTY(bool psMessageError READ psMessageError NOTIFY psChanged)
-    Q_PROPERTY(int psHeight READ psHeight WRITE setPsHeight NOTIFY psChanged)   // 720 / 1080
+    Q_PROPERTY(int psHeight READ psHeight WRITE setPsHeight NOTIFY psChanged)   // 360 / 540 / 720 / 1080
+    Q_PROPERTY(int psBitrate READ psBitrate WRITE setPsBitrate NOTIFY psChanged)   // kbit/s, 0 = the console's own
+    Q_PROPERTY(int psHaptics READ psHaptics WRITE setPsHaptics NOTIFY psChanged)   // DualSense: 0 off, 1 rumble, 2 haptics
+    Q_PROPERTY(int psVibration READ psVibration WRITE setPsVibration NOTIFY psChanged)   // 25..100 %
+    Q_PROPERTY(bool psTouchpad READ psTouchpad WRITE setPsTouchpad NOTIFY psChanged)   // the picture as touchpad
+    // streaming services (PlayerBridgeWeb.cpp): [{id, name}], "needBrowser" / "noWidevine" / "ready" / "signIn"
+    Q_PROPERTY(QVariantList webServices READ webServices CONSTANT)
+    Q_PROPERTY(QString webState READ webState NOTIFY webChanged)
+    Q_PROPERTY(QString webMessage READ webMessage NOTIFY webChanged)
+    Q_PROPERTY(bool webActive READ webActive NOTIFY mediaChanged)
+    Q_PROPERTY(bool xcMic READ xcMic WRITE setXcMic NOTIFY psChanged)   // Xbox Cloud: the microphone in games
+    Q_PROPERTY(bool gfnHdr READ gfnHdr WRITE setGfnHdr NOTIFY psChanged)   // GeForce NOW in HDR (when the game has it)
+    Q_PROPERTY(bool psMotion READ psMotion WRITE setPsMotion NOTIFY psChanged)   // gyro / accelerometer to the console
+    Q_PROPERTY(bool psHandheldPads READ psHandheldPads WRITE setPsHandheldPads NOTIFY psChanged)   // Deck / Legion Go pads
+    Q_PROPERTY(int psOnEnd READ psOnEnd WRITE setPsOnEnd NOTIFY psChanged)   // closing: 0 ask, 1 rest mode, 2 leave on
+    Q_PROPERTY(bool psInternet READ psInternet WRITE setPsInternet NOTIFY psChanged)   // over the internet when away
+    Q_PROPERTY(bool psInternetReady READ psInternetReady NOTIFY psChanged)   // the sign-in can do it
+    Q_PROPERTY(bool psMic READ psMic NOTIFY psChanged)
     Q_PROPERTY(int psFps READ psFps WRITE setPsFps NOTIFY psChanged)            // 30 / 60
     Q_PROPERTY(bool psHdr READ psHdr WRITE setPsHdr NOTIFY psChanged)           // PS5: HDR picture
     Q_PROPERTY(bool psActive READ psActive NOTIFY mediaChanged)
+    Q_PROPERTY(bool psStreaming READ psStreaming NOTIFY mediaChanged)   // a PlayStation stream (not Moonlight etc.)
     // Moonlight (Moonlight.h): the PCs added, [{id, name, address, paired, online, currentGame, apps: [{id, name}]}];
     // the PIN shown while pairing; the picture asked for
     Q_PROPERTY(QVariantList mlHosts READ mlHosts NOTIFY psChanged)
@@ -277,6 +321,7 @@ class PlayerBridge : public QObject {
     Q_PROPERTY(QString gfnUrl READ gfnUrl NOTIFY gfnChanged)
     Q_PROPERTY(QString gfnUser READ gfnUser NOTIFY gfnChanged)
     Q_PROPERTY(QVariantList gfnGames READ gfnGames NOTIFY gfnChanged)
+    Q_PROPERTY(QVariantList remoteRecent READ remoteRecent NOTIFY remoteRecentChanged)
     Q_PROPERTY(int gfnProgress READ gfnProgress NOTIFY gfnChanged)
     // Xbox Cloud (Xcloud.h, the browser BrowserAddon.h): "missing", "installing", "ready", "signIn" (the visible browser
     // is open), the download's progress, a message
@@ -291,6 +336,26 @@ public:
     bool demoAvailable() const;
     bool demoActive() const { return demoActive_ && engine_.isOpen(); }
     bool retroActive() const { return retroActive_ && engine_.isOpen(); }
+    bool retroTouch() const { return retroActive() && retroSystem_ == QLatin1String("nds"); }
+    double pictureAspect() const {
+        const auto& i = engine_.info();
+        return i.width > 0 && i.height > 0 ? double(i.width) / i.height : 16.0 / 9.0;
+    }
+    // the touchscreen of the game (x / y 0..1 of its picture)
+    Q_INVOKABLE void retroPointer(bool down, double x, double y);
+    bool retroArcade() const { return retroActive() && retroSystem_ == QLatin1String("arcade"); }
+    bool retroLightgun() const;
+    void setRetroLightgun(bool on);
+    bool retroCrosshair() const;
+    int retroGunBorder() const;
+    void setRetroGunBorder(int size);
+    void setRetroCrosshair(bool on);
+    int retroGuns() const { return retroGuns_; }
+    QString retroGunInfo() const;
+    // the window's pointer as player 1's gun: x / y 0..1 across the picture, buttons Qt's (left trigger, right reload,
+    // middle aux A); and where the picture lies on the screen (0..1 of it), for the guns read from their devices
+    Q_INVOKABLE void retroGunMouse(double x, double y, int buttons);
+    Q_INVOKABLE void setGunView(double x, double y, double w, double h);
     int retroDiscs() const { return retroDiscs_; }
     int retroRunAhead() const;
     void setRetroRunAhead(int frames);
@@ -381,6 +446,12 @@ public:
     bool pacingRepair() const { return s_.pacingRepair; }
     bool hudLock() const { return s_.hudLock; }
     void setHudLock(bool v) { s_.hudLock = v; QSettings().setValue("enh/hudLock", v); applyEnhance(); }
+    int fgInterp() const { return s_.fgInterp; }
+    void setFgInterp(int v) { s_.fgInterp = std::clamp(v, 0, 2); QSettings().setValue("enh/fgInterp", s_.fgInterp); applyEnhance(); }
+    int fgMult() const { return s_.fgMult; }
+    int fgNeural() const { return s_.fgNeural; }
+    void setFgNeural(int v) { s_.fgNeural = std::clamp(v, 0, 2); QSettings().setValue("enh/fgNeural", s_.fgNeural); applyEnhance(); }
+    void setFgMult(int v) { s_.fgMult = std::clamp(v, 2, 4); QSettings().setValue("enh/fgMult", s_.fgMult); applyEnhance(); }
     void setPacingRepair(bool v) { s_.pacingRepair = v; QSettings().setValue("enh/pacingRepair", v); applyEnhance(); }
     bool lsfgVrrWarning() const { return desktopVrr_ && s_.lsfgFg(); }
     QString vrrScreens() const { return vrrScreens_; }
@@ -448,6 +519,15 @@ public:
     double displayHz() const;
     // Set by main() before the window exists: whether Vulkan UI is used and whether lsfg-vk was enabled for this run.
     void setRunContext(bool vulkanUi, bool lsfgActive, bool lsfgCrashed);
+    // shipped: the afmf-linux layer folder that comes with VeyAmux (empty when it was not built in)
+    void setAfmfContext(bool active, bool crashed, const QString& shipped) {
+        afmfActive_ = active; afmfCrashed_ = crashed; afmfShipped_ = shipped; refreshAfmf();
+    }
+    QString afmfState() const;
+    QString afmfLayer() const { return afmfLayer_; }
+    Q_INVOKABLE void retryAfmf();
+    // the installed afmf-linux is used first, else the one shipped with VeyAmux
+    Q_INVOKABLE void refreshAfmf() { afmfLayer_ = lsfg::afmfLayer(); if (afmfLayer_.isEmpty()) afmfLayer_ = afmfShipped_; emit lsfgChanged(); }
     void setWindow(QWindow* w) {
         window_ = w;
         refreshEdidPeak();
@@ -493,6 +573,7 @@ public:
     void setPixelPerfect(bool v) { s_.pixelPerfect = v; applyEnhance(); }
     void setPixelGrid(int v) { s_.pixelGrid = std::clamp(v, 0, 1); applyEnhance(); }
     void setFrameGenMode(int v);
+    int inAppMultNow() const;
     void setFxaaQuality(int v);
     void setSharpen(double v);
     void setExposure(double v);
@@ -644,6 +725,12 @@ public:
     Q_INVOKABLE void toggleStream();
     // Adds VeyAmux to Steam as a non-Steam game (fullscreen, last capture card), for Big Picture / Game Mode
     Q_INVOKABLE void addToSteam();
+    // the desktop's application menu (KDE, GNOME; the Steam Deck's desktop mode): an entry that starts this AppImage
+    Q_PROPERTY(bool inAppMenu READ inAppMenu NOTIFY appMenuChanged)
+    bool inAppMenu() const;
+    Q_INVOKABLE void addToAppMenu();
+    Q_INVOKABLE void removeFromAppMenu();
+    Q_SIGNAL void appMenuChanged();
     void noticeGamescopeFailed() {
         showNotice(L("gamescope did not start last time, so VeyAmux starts normally (gamescope start switched off)",
                      "gamescope startede ikke sidst, så VeyAmux starter normalt (start i gamescope er slået fra)"));
@@ -677,7 +764,26 @@ public slots:
     QVariantList audioSources();
     Q_INVOKABLE QVariantList audioSinks();   // [{name, desc}] from pactl
     QString audioOutput() const { return QSettings().value("audio/sink").toString(); }
-    void setAudioOutput(const QString& s) { QSettings().setValue("audio/sink", s); engine_.setAudioSink(s.toStdString()); emit audioChanged(); }
+    void setAudioOutput(const QString& s) {
+        QSettings().setValue("audio/sink", s); engine_.setAudioSink(s.toStdString());
+        if (music_) music_->setSink(s.toStdString());
+        emit audioChanged();
+    }
+    // the start music: on / off, kept (System and the start screen)
+    bool musicOn() const { return QSettings().value("ui/music", true).toBool(); }
+    void setMusicOn(bool v) { QSettings().setValue("ui/music", v); updateMusic(); emit musicChanged(); }
+    // the start screen's moving background (one per theme), kept; also under System
+    bool animatedBackground() const { return QSettings().value("ui/animBg", true).toBool(); }
+    void setAnimatedBackground(bool v) { QSettings().setValue("ui/animBg", v); emit musicChanged(); }
+    QStringList startHidden() const { return QSettings().value("ui/hidden").toStringList(); }
+    Q_INVOKABLE void setStartShown(const QString& part, bool shown) {
+        QStringList h = startHidden();
+        h.removeAll(part);
+        if (!shown) h << part;
+        QSettings().setValue("ui/hidden", h);
+        emit startHiddenChanged();
+    }
+    void updateMusic() { if (music_) music_->setPlaying(musicReady_ && musicOn() && !engine_.isOpen()); }
     bool normalize() const { return QSettings().value("audio/normalize", false).toBool(); }
     void setNormalize(bool v) { QSettings().setValue("audio/normalize", v); engine_.setNormalize(v); emit audioChanged(); }
     bool surround() const { return QSettings().value("audio/surround", false).toBool(); }
@@ -700,6 +806,10 @@ public slots:
     bool openStream(const QString& url, const QString& headers, const QString& title);
     void openDialog();
     void closeMedia();                             // back to the start screen (or the page it came from)
+    void stopSource();                             // the user closes it (menu, Home): a Remote Play service ends too
+    // Steam's on-screen keyboard (Steam Deck, handhelds in Steam's Game Mode / Big Picture), placed by the text field at
+    // x, y, w, h (window pixels); false when VeyAmux does not run under Steam
+    bool openSteamKeyboard(int x, int y, int w, int h);
     // a game in an emulator core (GameLibrary.h, Libretro.h)
     void openGame(const QString& core, const QString& rom, const QString& title, const QString& systemId, const QString& biosDir,
                   bool resume = false);
@@ -748,6 +858,43 @@ public slots:
     bool psHdr() const;
     void setPsHdr(bool v);
     bool psActive() const;
+    bool psStreaming() const;
+    int psBitrate() const;
+    void setPsBitrate(int k);
+    int psHaptics() const;
+    void setPsHaptics(int m);
+    int psVibration() const;
+    void setPsVibration(int v);
+    bool psTouchpad() const;
+    bool psMotion() const;
+    QVariantList webServices() const;
+    QString webState() const { return webState_; }
+    QString webMessage() const { return webMessage_; }
+    bool webActive() const;
+    Q_INVOKABLE void webOpen();
+    Q_INVOKABLE void webSignIn(const QString& id);
+    Q_INVOKABLE void webPlay(const QString& id);
+    Q_INVOKABLE void webMouse(const QString& type, double x, double y);   // "down" / "up" / "move", 0..1 of the page
+    Q_INVOKABLE void webWheel(double dy);
+    Q_INVOKABLE void webKey(int key, const QString& text, bool down);
+    bool xcMic() const { return QSettings().value("xcloud/mic", false).toBool(); }
+    void setXcMic(bool v) { QSettings().setValue("xcloud/mic", v); emit psChanged(); }
+    bool gfnHdr() const { return QSettings().value("gfn/hdr", false).toBool(); }
+    void setGfnHdr(bool v) { QSettings().setValue("gfn/hdr", v); emit psChanged(); }
+    void setPsMotion(bool v);
+    bool psHandheldPads() const;
+    void setPsHandheldPads(bool v);
+    void setPsTouchpad(bool v);
+    int psOnEnd() const;
+    void setPsOnEnd(int v);
+    bool psInternet() const;
+    void setPsInternet(bool v);
+    bool psInternetReady() const;
+    bool psMic() const;
+    Q_INVOKABLE void psToggleMic();
+    Q_INVOKABLE void psTouch(int finger, bool down, double x, double y);   // x / y 0..1 of the picture
+    Q_INVOKABLE void psTouchClick();   // the touchpad pressed (a tap)
+    Q_INVOKABLE void psRestMode();     // the streamed console into rest mode, then the stream closes
     Q_INVOKABLE void psStartSearch();       // while the Remote Play window is open
     Q_INVOKABLE void psStopSearch();
     Q_INVOKABLE void psOpenLogin();         // the PlayStation Network login page in the browser
@@ -776,6 +923,7 @@ public slots:
     Q_INVOKABLE void mlPair(const QString& id);                    // shows mlPin until it is typed into Sunshine
     Q_INVOKABLE void mlPlay(const QString& id, int appId, const QString& appName);
     Q_INVOKABLE void mlQuitApp(const QString& id);
+    Q_INVOKABLE void mlWake(const QString& id);   // Wake-on-LAN
     void mlResume(const QString& id);                              // the last app again (a restart from the menu)
     // GeForce NOW
     QString gfnState() const { return gfnState_; }
@@ -803,16 +951,26 @@ public slots:
     Q_INVOKABLE void xcInstall();           // downloads ungoogled-chromium
     Q_INVOKABLE void xcSignIn();            // the browser, visible, on xbox.com/play (the Microsoft sign-in, once)
     Q_INVOKABLE void xcPlay();              // the browser, headless, its tab as the source
+    Q_INVOKABLE void xcStart();             // the one button: plays, and opens the sign-in window when Xbox asks for it
+    // Recently played on every Remote Play service, for the start screen's "Continue playing": [{kind "remote",
+    // key, service ("ps", "moonlight", "gfn", "xbox"), tab (the Remote Play window's), title, sub, image, at (ms)}]
+    QVariantList remoteRecent() const;
+    Q_INVOKABLE void resumeRemote(const QString& key);
+    Q_INVOKABLE void forgetRemote(const QString& key);
     // the controller, PlayStation layout (Gamepad -> RemotePlay); idle while the menu is open
     void psPad(quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
     void psPlayer(int player, quint32 buttons, double lx, double ly, double rx, double ry, double l2, double r2);
 
 signals:
     void nvidiaInstallChanged();
+    void webChanged();
+    void musicChanged();
+    void startHiddenChanged();
     void closing();                     // the video is about to be closed or replaced (its position is still there)
     void subtitlesChanged();
     void inputPrefsChanged();
     void retroDiscChanged();
+    void retroGunsChanged();
     void retroOptionsChanged();
     void subtitleStyleChanged();
     void startPageChanged();
@@ -821,6 +979,8 @@ signals:
     void updateChanged();
     void psChanged();
     void gfnChanged();
+    void remoteRecentChanged();
+    void remoteStreamFailed(int tab);   // a Remote Play stream failed and closed: its tab shows why
     void xcChanged();
     void psRumble(int low, int high);
     void demoChanged();
@@ -875,6 +1035,10 @@ private:
     quint32 retroKeys_ = 0;
     bool touchEnabled_ = QSettings().value("ui/touch", true).toBool();
     int retroDiscs_ = 0, retroDisc_ = 0;
+    int retroGuns_ = 0, retroGunPlayers_ = 0;
+    bool lightgunsOn_ = false;
+    std::mutex gunViewM_;
+    double gunView_[4] = {0, 0, 1, 1};   // the picture on the screen: x, y, w, h (0..1)
     QString retroSystem_;
     bool retroRewindKey_ = false;
     std::vector<std::pair<int, int>> retroMap_;   // libretro button -> controller button, for this system (empty: the usual)
@@ -933,6 +1097,7 @@ private:
         std::array<double, veyamux::GpuTimer::kStages> stages{};
         int samples = 0, gpuFrames = 0;
         QString counters;           // hardware counters (when switched on): "name=value unit; .."
+        double fgFlow = -1, fgMotion = -1, fgInterp = -1;   // frame generation's parts, GPU ms (-1: not measured)
     };
     struct Bench {
         bool running = false;
@@ -1026,6 +1191,16 @@ private:
     QHash<QString, std::function<void(bool ok, const QJsonObject& result, const QString& message)>> gfnPending_;
     QString gfnCaps_;                   // the streamer's capabilities (JSON) for session.create
     QJsonObject gfnSession_;            // the session being started / streamed
+    QString padLoggedFor_;              // the stream whose first controller input was logged
+    // Select as the PS button in PlayStation streams (psPad): a tap = a PS tap, held = PS held; never with Start
+    struct SelectPs {
+        bool down = false, combo = false, held = false;
+        qint64 tapUntil = 0;                // a tap: PS pressed until then (ms since epoch)
+        QTimer* holdTimer = nullptr;
+        quint32 buttons = 0;                // the last state, sent again when the PS button changes on its own
+        double lx = 0, ly = 0, rx = 0, ry = 0, l2 = 0, r2 = 0;
+    } selPs_;
+    void psSendPad();
     QString gfnPrepared_;               // the session whose stream was prepared (once)
     QJsonObject gfnScope_;
     QString gfnTitle_;
@@ -1064,7 +1239,24 @@ private:
     QString xcState_ = "missing", xcMessage_;
     int xcProgress_ = 0;
     QProcess* xcBrowser_ = nullptr;
+    QProcess* psLoginBrowser_ = nullptr;
+    bool userClosing_ = false;
+    int psInUseRetries_ = 0;
+    bool psResting_ = false;
+    bool psNotSeen_ = false;                  // the last start: the console was not seen on this network
+    QMetaObject::Connection psLoginWait_;     // the sign-in waits for VeyAmux's browser to be fetched           // rest mode asked for: the stream's end is expected
+    int psNoPictureRetries_ = 0;        // a stream without a picture started again            // "already in use" tries again (reset when a stream gives a picture or a new start)          // stopSource: the user closed the source   // the PSN sign-in in VeyAmux's browser
     bool xcStopping_ = false;
+    bool xcAutoSignIn_ = false;
+    QString xcPlayUrl_;                 // a game's launch page to open instead of xbox.com/play ("Continue playing")
+    QString gfnResumeApp_;              // a game to start once the library is loaded ("Continue playing")
+    void rememberRemote(const QString& key, const QVariantMap& item);
+    void updateRemote(const QString& key, const QVariantMap& fields);   // (its place in the list stays)
+    void xcCover(const QString& product);   // an Xbox game's box art from Microsoft's store catalog
+    void psClosedConsole(const QString& id);   // the game that ran, into "Continue playing"; the window's state cleared
+    void psCloseLoginBrowser();
+    bool psPsnBrowser(const QString& url);   // the Remote Play sign-in in VeyAmux's browser (the PSN extension)
+    int xcBrowserLines_ = 0;            // the browser's error lines logged this start         // the sign-in window was opened by itself once since the button
     void xcSet(const QString& state, const QString& message = {});
     bool xcWriteExtension(int port, const QString& token, QString& dir, bool signin = false);
     void xcWatchPage();
@@ -1073,7 +1265,11 @@ private:
     QVariantList psSeen_;           // last discovery result
     void psRun(const QString& busy, std::function<void(QString& message, bool& error)> work, std::function<void()> done = {});
     void psSay(const QString& message, bool error);
-    bool psStart(const QString& id, QString& error);
+    bool psStart(const QString& id, QString& error, void* internet = nullptr);
+    void psReconnect(const QString& id);
+    void psConnectAgain(const QString& id);   // psConnect without resetting the retry counts   // a retry: over the internet again when the stream went that way
+    bool psOverInternet_ = false;
+    QString clientDuid();
     LiveVulkan* liveVk_ = nullptr;
     void updateDisplayIdle();
     DisplayIdleInhibitor displayIdle_;
@@ -1117,6 +1313,8 @@ private:
     void restartWithSource();
     lsfg::Detection lsfg_;
     bool vulkanUi_ = false, lsfgActive_ = false, lsfgCrashed_ = false;
+    bool afmfActive_ = false, afmfCrashed_ = false, afmfOffPending_ = false;
+    QString afmfLayer_, afmfShipped_;
     QString lsfgInstall_, lsfgInstallText_;
     bool lsfgAutoTried_ = false;
     bool steamBusy_ = false;
@@ -1153,6 +1351,33 @@ private:
     int obsStreamH_ = -2;             // what the live path was last told (-1 = off)
     void updateObsSource();
     std::unique_ptr<veyamux::Recorder> rec_;
+    std::unique_ptr<veyamux::StartMusic> music_;
+    // streaming services (PlayerBridgeWeb.cpp)
+    QString webState_ = "ready", webMessage_, webService_;
+    QProcess* webBrowser_ = nullptr;
+    bool webStopping_ = false;
+    int webBrowserLines_ = 0;
+    int cdpWrite_ = -1, cdpRead_ = -1, cdpSeq_ = 0;
+    class QSocketNotifier* cdpNote_ = nullptr;
+    QByteArray cdpBuf_;
+    QString cdpSession_;
+    bool cdpAttaching_ = false;
+    QHash<int, std::function<void(const QJsonObject&)>> cdpCalls_;
+    double webMouseX_ = 960, webMouseY_ = 540;
+    bool webMouseDown_ = false;
+    quint32 webPadLast_ = 0;
+    void webSet(const QString& state, const QString& message = {});
+    bool webStartBrowser(const QString& url, bool visible, int port, const QString& token);
+    void webStopBrowser();
+    void webClosed();
+    void webPad(quint32 buttons);
+    void cdpSend(const QString& method, const QJsonObject& params, std::function<void(const QJsonObject&)> done = {}, bool session = true);
+    void cdpReadAll();
+    void cdpAttach();
+    std::atomic<bool> protected_{false};   // a streaming service plays: nothing recorded or shared (refuseProtected)
+    bool refuseProtected();
+    void setProtectedSource(bool on);
+    bool musicReady_ = false;
     bool replay_ = false;
     int replaySeconds_ = 30, recHeight_ = 1080;
     int recStreamH_ = -2;

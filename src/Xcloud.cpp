@@ -16,10 +16,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -54,6 +56,9 @@ std::function<void(int, int)> g_rumble;
 std::function<void(const std::string&)> g_state;
 std::atomic<bool> g_everConnected{false};
 std::atomic<bool> g_firstPicture{false};
+std::mutex g_padM;
+std::string g_lastPad;   // the controller's last state sent (only changes are sent; a new connection gets it again)
+void sendText(int fd, const std::string& s);
 std::atomic<uint64_t> g_bytes{0};
 
 bool readAll(int fd, void* buf, size_t n) {
@@ -94,6 +99,7 @@ void sendText(int fd, const std::string& s) {
 } // namespace
 
 struct Stream::Impl {
+    bool web = false;   // "web:" (a streaming service), not Xbox Cloud
     std::mutex m;
     std::condition_variable cv;
     RawFrame latest, spare;
@@ -194,7 +200,8 @@ void deliver(const std::vector<uint8_t>& msg, bool binary) {
     // the page's state and the sign-in window's "signed in": also without a stream
     if (!binary) {
         const std::string t(msg.begin(), msg.end());
-        if (t.find("\"state\":") != std::string::npos || t.find("\"signedIn\":") != std::string::npos) {
+        if (t.find("\"state\":") != std::string::npos || t.find("\"signedIn\":") != std::string::npos || t.find("\"event\":") != std::string::npos ||
+            t.find("\"needSignIn\":") != std::string::npos || t.find("\"psnRedirect\":") != std::string::npos) {
             std::function<void(const std::string&)> cb;
             { std::lock_guard c(g_cbM); cb = g_state; }
             if (cb) cb(t);
@@ -210,8 +217,13 @@ void deliver(const std::vector<uint8_t>& msg, bool binary) {
         const std::string t(msg.begin(), msg.end());
         // {"rumble":[strong,weak,ms]} - strong / weak 0..1
         if (const size_t p = t.find("\"rumble\":["); p != std::string::npos) {
+            // (from_chars: not the locale's decimal comma, as sscanf's %lf would be)
             double a = 0, b = 0;
-            if (std::sscanf(t.c_str() + p + 10, "%lf,%lf", &a, &b) == 2) {
+            const char* q = t.c_str() + p + 10;
+            const char* end = t.c_str() + t.size();
+            auto r1 = std::from_chars(q, end, a);
+            auto r2 = r1.ec == std::errc() && r1.ptr < end && *r1.ptr == ',' ? std::from_chars(r1.ptr + 1, end, b) : std::from_chars_result{r1.ptr, std::errc::invalid_argument};
+            if (r1.ec == std::errc() && r2.ec == std::errc()) {
                 std::function<void(int, int)> cb;
                 { std::lock_guard c(g_cbM); cb = g_rumble; }
                 if (cb) cb(int(std::lround(std::clamp(a, 0.0, 1.0) * 255)), int(std::lround(std::clamp(b, 0.0, 1.0) * 255)));
@@ -254,6 +266,11 @@ void serve() {
         { std::lock_guard l(g_activeM); if (g_active) { std::lock_guard s(g_active->m); g_active->connected = true; } }
         g_everConnected = true;
         std::fprintf(stderr, "xcloud: the page's bridge connected\n");
+        {   // the controller as it is now (the page may have reloaded)
+            std::string pad;
+            { std::lock_guard p(g_padM); pad = g_lastPad; }
+            if (!pad.empty()) { std::lock_guard s(g_srv.sendM); sendText(fd, pad); }
+        }
         std::vector<uint8_t> msg;
         bool msgBinary = false;
         for (;;) {
@@ -352,12 +369,13 @@ Stream::~Stream() { close(); }
 
 bool Stream::open(const std::string& path, std::string& error) {
     close();
-    const std::string tok = path.rfind("xc:", 0) == 0 ? path.substr(3) : path;
+    const std::string tok = path.rfind("xc:", 0) == 0 ? path.substr(3) : path.rfind("web:", 0) == 0 ? path.substr(4) : path;
     {
         std::lock_guard l(g_srv.m);
         if (g_srv.token.empty() || g_srv.token != tok) { error = "Start Xbox Cloud in the Remote Play window first"; return false; }
     }
     p_ = std::make_unique<Impl>();
+    p_->web = path.rfind("web:", 0) == 0;   // a streaming service's page (PlayerBridgeWeb.cpp)
     std::lock_guard l(g_activeM);
     g_active = p_.get();
     return true;
@@ -386,22 +404,28 @@ NetStream::Result Stream::readLatest(RawFrame& out, int timeoutMs, std::string& 
 int Stream::width() const { return 1920; }
 int Stream::height() const { return 1080; }
 double Stream::fps() const { return 60.0; }
-std::string Stream::name() const { return "Xbox Cloud"; }
+std::string Stream::name() const { return p_ && p_->web ? "Streaming" : "Xbox Cloud"; }
 
 void setController(uint32_t buttons, double lx, double ly, double rx, double ry, double l2, double r2) {
     {
         std::lock_guard l(g_activeM);
         if (!g_active) return;
     }
-    // only on a change (the bridge holds the state between messages)
-    static std::mutex lastM;
-    static std::string last;
-    char buf[160];
-    std::snprintf(buf, sizeof buf, "{\"pad\":[%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}", buttons, lx, ly, rx, ry, l2, r2);
+    // only on a change (the bridge holds the state between messages). The numbers are written by hand: printf's
+    // %f follows the locale (VeyAmux runs with the user's), and a Danish "0,500" is not JSON - the page threw every
+    // message away
+    auto num = [](double v) {
+        const long m = std::lround(std::clamp(v, -1.0, 1.0) * 1000);
+        char b[16];
+        std::snprintf(b, sizeof b, "%s%ld.%03ld", m < 0 ? "-" : "", std::labs(m) / 1000, std::labs(m) % 1000);
+        return std::string(b);
+    };
+    const std::string buf = "{\"pad\":[" + std::to_string(buttons) + "," + num(lx) + "," + num(ly) + "," + num(rx) + "," + num(ry) +
+                            "," + num(l2) + "," + num(r2) + "]}";
     {
-        std::lock_guard l(lastM);
-        if (last == buf) return;
-        last = buf;
+        std::lock_guard l(g_padM);
+        if (g_lastPad == buf) return;
+        g_lastPad = buf;
     }
     std::lock_guard l(g_srv.m);
     if (g_srv.clientFd < 0) return;

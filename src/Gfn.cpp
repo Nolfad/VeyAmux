@@ -418,7 +418,7 @@ struct Stream::Impl {
             api.release(frame);
             if (!ok) { fail("The graphics card stopped while copying GeForce NOW's picture"); break; }
             format = out.texture_format;
-            deliver(out.width, out.height, out.texture_format);
+            deliver(out.width, out.height, out.texture_format, out.color_space);
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             const double o = copyMs.load();
             copyMs = o <= 0 ? ms : o + 0.1 * (ms - o);
@@ -428,8 +428,58 @@ struct Stream::Impl {
         cleanupVulkan();
     }
 
-    // -> RGBA8 (HDR pictures are shown in SDR for now: 10-bit and half-float are narrowed)
-    void deliver(uint32_t w, uint32_t h, uint32_t fmt) {
+    // HDR (PQ, BT.2020 RGB) -> P010 (Y'CbCr BT.2020, limited range), which VeyAmux's HDR path takes like a PS5's or a
+    // Sunshine PC's picture; chroma from each 2 x 2 block
+    void deliverPq(uint32_t w, uint32_t h, uint32_t fmt) {
+        RawFrame f;
+        { std::lock_guard l(m); f.data.swap(spare.data); }
+        f.fmt = RawFrame::P010;
+        f.w = int(w & ~1u); f.h = int(h & ~1u); f.stride = f.w * 2;
+        const size_t W = size_t(f.w), H = size_t(f.h);
+        f.data.resize(W * H * 2 + W * H);
+        uint16_t* Y = reinterpret_cast<uint16_t*>(f.data.data());
+        uint16_t* UV = Y + W * H;
+        auto rgbAt = [&](size_t x, size_t y, float& r, float& g, float& b) {
+            const size_t i = y * w + x;
+            if (fmt == OPENNOW_STREAMER_TEXTURE_FORMAT_RGB10A2) {
+                const uint32_t p = static_cast<const uint32_t*>(mapped)[i];
+                r = float(p & 1023) / 1023.0f; g = float((p >> 10) & 1023) / 1023.0f; b = float((p >> 20) & 1023) / 1023.0f;
+            } else {
+                const uint16_t* s = static_cast<const uint16_t*>(mapped) + i * 4;
+                auto half = [](uint16_t v) {
+                    const int e = (v >> 10) & 31, mm = v & 1023;
+                    const float x = e == 0 ? mm / 16777216.0f : std::ldexp(1.0f + mm / 1024.0f, e - 15);
+                    return (v & 0x8000) ? 0.0f : std::min(x, 1.0f);
+                };
+                r = half(s[0]); g = half(s[1]); b = half(s[2]);
+            }
+        };
+        for (size_t y = 0; y < H; y += 2)
+            for (size_t x = 0; x < W; x += 2) {
+                float cb = 0, cr = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        float r, g, b;
+                        rgbAt(x + dx, y + dy, r, g, b);
+                        const float yy = 0.2627f * r + 0.6780f * g + 0.0593f * b;
+                        cb += (b - yy) / 1.8814f;
+                        cr += (r - yy) / 1.4746f;
+                        Y[(y + dy) * W + x + dx] = uint16_t(std::lround(64.0f + 876.0f * yy)) << 6;
+                    }
+                UV[(y / 2) * W + x] = uint16_t(std::lround(std::clamp(512.0f + 896.0f * cb / 4.0f, 64.0f, 960.0f))) << 6;
+                UV[(y / 2) * W + x + 1] = uint16_t(std::lround(std::clamp(512.0f + 896.0f * cr / 4.0f, 64.0f, 960.0f))) << 6;
+            }
+        f.captured = std::chrono::steady_clock::now();
+        std::lock_guard l(m);
+        std::swap(latest, f);
+        if (f.data.capacity() > spare.data.capacity()) spare.data.swap(f.data);
+        fresh = true;
+        cv.notify_all();
+    }
+
+    // -> RGBA8; a PQ HDR picture -> P010 (HLG is narrowed to SDR)
+    void deliver(uint32_t w, uint32_t h, uint32_t fmt, uint32_t colorSpace) {
+        if (colorSpace == OPENNOW_STREAMER_COLOR_SPACE_PQ2020 && fmt != OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA8) { deliverPq(w, h, fmt); return; }
         RawFrame f;
         { std::lock_guard l(m); f.data.swap(spare.data); }
         f.fmt = RawFrame::RGBA;

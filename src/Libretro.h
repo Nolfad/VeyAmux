@@ -28,6 +28,7 @@ struct Game {
     bool resume = false;     // continue where the game was quit (its automatic state)
     int runAhead = 0;        // frames run ahead (0-2): the game's own input delay taken away
     bool rewind = false;     // keep the last seconds, to step back through them
+    bool lightgun = false;   // light guns: players 1 and 2 become light guns in the games that have them (arcade)
     // RetroAchievements (Achievements.h): the signed-in account and the console's number there (0: none)
     std::string raUser, raToken;
     int raConsole = 0;
@@ -39,7 +40,13 @@ Game game();
 // The controllers (all of them as player 1) and the keyboard are kept apart and combined.
 void setPad(uint32_t buttons, double lx, double ly, double rx, double ry);
 void setPad(int port, uint32_t buttons, double lx, double ly, double rx, double ry);   // players 1-4 (port 0-3)
-void setKeys(uint32_t buttons);
+void setKeys(uint32_t buttons);   // the keyboard: bits 0-15 player 1, bits 16-31 player 2 (an arcade's 2 / 6 keys)
+// light guns (players 1 and 2): x / y -1..1 across the game's picture. Off the picture (kGunOff), or with the reload
+// button, a shot goes off screen (how most gun games reload). Start / Select add to the player's controller.
+enum : uint32_t { kGunTrigger = 1, kGunReload = 2, kGunAuxA = 4, kGunAuxB = 8, kGunAuxC = 16, kGunStart = 32, kGunSelect = 64, kGunOff = 128 };
+void setGun(int gun, double x, double y, uint32_t buttons);
+// a touchscreen (Nintendo DS): libretro's pointer, x / y -1..1 across the whole picture (both screens), and down
+void setPointer(bool down, double x, double y);
 // PlayStation layout bits (remoteplay::Button, from Gamepad.h's padState) to libretro buttons
 uint32_t fromPlayStation(uint32_t ps, double l2, double r2);
 void setRumbleCallback(std::function<void(int low, int high)> cb);   // 0..255 each
@@ -68,7 +75,8 @@ void setPaused(bool p);
 std::string takeMessage();
 
 // what is running ("Snes9x 1.62", 60.1 fps, 256x224)
-struct Info { std::string core; double fps = 0; double sampleRate = 0; int w = 0, h = 0; float aspect = 0; };
+struct Info { std::string core; double fps = 0; double sampleRate = 0; int w = 0, h = 0; float aspect = 0;
+              int guns = 0; };   // guns: the players that are light guns in this game (bit 0 player 1, bit 1 player 2)
 Info info();
 
 // does the core load here (built for this system, all its libraries present)? Its name and the file types it reads

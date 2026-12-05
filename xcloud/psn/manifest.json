@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "VeyAmux PlayStation login",
+  "version": "1.0",
+  "description": "Hands the PlayStation Network sign-in's answer to VeyAmux (Remote Play), so it need not be copied by hand.",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://remoteplay.dl.playstation.net/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "csp",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://remoteplay.dl.playstation.net/*"
+      ],
+      "js": [
+        "config.js",
+        "psn.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ]
+}

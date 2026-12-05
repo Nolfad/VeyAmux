@@ -39,15 +39,16 @@ class H(http.server.SimpleHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", 8765), functools.partial(H, directory=sys.argv[1])).serve_forever()
 PY
 python3 "$W/serve.py" "$W/site" 2>"$W/http.log" & HS=$!
-coproc T { "$B/veyamux-xcloud-test" 12; }
+coproc T { "$B/veyamux-xcloud-test" 12 2>"$W/page.log"; }
 read -r PORT TOKEN <&"${T[0]}"
 echo "window.__veyamux={port:$PORT,token:\"$TOKEN\",width:1920,height:1080};" > "$W/ext/config.js"
 SANDBOX=; [ "$(id -u)" = 0 ] && SANDBOX=--no-sandbox
 "$CHROME" --headless=new $SANDBOX --user-data-dir="$W/profile" --mute-audio --auto-accept-this-tab-capture --window-size=1920,1080 \
-  "--screen-info={0,0 2560x1440}" --load-extension="$W/ext" --disable-features=DisableLoadExtensionCommandLineSwitch \
+  "--screen-info={0,0 2560x1440}" --load-extension="$W/ext" --disable-features=DisableLoadExtensionCommandLineSwitch,LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets,LocalNetworkAccessChecksWebRTC \
   --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding \
   --app=http://127.0.0.1:8765/play/ 2>/dev/null & CH=$!
 RES=$(cat <&"${T[0]}")
+cat "$W/page.log" >&2
 echo "$RES"
 if ! echo "$RES" | grep -q "connected 1"; then
     # Google Chrome (and the CI's Chromium wrapper) ignore --load-extension; ungoogled-chromium does not

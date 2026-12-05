@@ -4,12 +4,19 @@
 #include "PlayerBridge.h"
 #include "Moonlight.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QSettings>
+#include <QStandardPaths>
+#include <QUrl>
 #include <QVariantMap>
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace ml = veyamux::moonlight;
 
@@ -57,6 +64,7 @@ void PlayerBridge::mlLoad() {
         h->host.gfeVersion = s(st.value("gfeVersion").toString());
         h->host.codecSupport = st.value("codecs").toInt();
         h->host.serverCert = s(st.value("serverCert").toString());
+        h->host.mac = s(st.value("mac").toString());
         h->host.paired = !h->host.serverCert.empty();
         st.endGroup();
         if (!h->host.address.empty()) mlHosts_.push_back(h);
@@ -74,6 +82,7 @@ void PlayerBridge::mlSave(const MlHostState& h) {
     st.setValue("gfeVersion", q(h.host.gfeVersion));
     st.setValue("codecs", h.host.codecSupport);
     st.setValue("serverCert", h.host.paired ? q(h.host.serverCert) : QString());
+    if (!h.host.mac.empty()) st.setValue("mac", q(h.host.mac));   // (kept while the PC is off: that is when it is needed)
 }
 
 QVariantList PlayerBridge::mlHosts() const {
@@ -86,7 +95,8 @@ QVariantList PlayerBridge::mlHosts() const {
         for (const auto& a : h->apps) if (a.id == h->host.currentGame) running = q(a.name);
         out << QVariantMap{{"id", q(h->host.id)}, {"name", q(h->host.name.empty() ? h->host.address : h->host.name)},
                            {"address", q(h->host.address)}, {"paired", h->host.paired}, {"online", h->online},
-                           {"currentGame", h->host.currentGame}, {"running", running}, {"apps", apps}};
+                           {"currentGame", h->host.currentGame}, {"running", running}, {"apps", apps},
+                           {"canWake", !h->host.mac.empty()}};
     }
     return out;
 }
@@ -113,6 +123,7 @@ void PlayerBridge::mlRefresh() {
             if (!h.online) continue;
             const bool wasPaired = h.host.paired;
             info.serverCert = h.host.serverCert;
+            if (info.mac.empty()) info.mac = h.host.mac;
             h.host = info;
             if (wasPaired && !h.host.paired) h.host.serverCert.clear();   // Sunshine forgot this device
             if (h.host.paired) ml::apps(h.host, h.apps, e);
@@ -193,14 +204,56 @@ void PlayerBridge::mlPlay(const QString& id, int appId, const QString& appName) 
     cfg.bitrateKbps = int(std::clamp(20000.0 * std::pow(scale, 0.8) * (cfg.hdr ? 1.25 : 1.0), 5000.0, 150000.0));
     QSettings().setValue("moonlight/hosts/" + id + "/lastApp", appId);
     QSettings().setValue("moonlight/hosts/" + id + "/lastAppName", appName);
-    psRun(L("Starting %1...", "Starter %1...").arg(appName), [cfg](QString& msg, bool& err) {
+    psRun(L("Starting %1...", "Starter %1...").arg(appName), [cfg](QString& msg, bool& err) mutable {
         std::string e;
+        // off (or asleep): woken first, when its network address is known, and given a minute to come up
+        ml::Host info = cfg.host;
+        if (!ml::serverInfo(cfg.host.address, info, e) && !cfg.host.mac.empty()) {
+            if (!ml::wakeOnLan(cfg.host, e)) { msg = q(e); err = true; return; }
+            bool up = false;
+            for (int i = 0; i < 30 && !up; ++i) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (i % 5 == 4) ml::wakeOnLan(cfg.host, e);
+                up = ml::serverInfo(cfg.host.address, info, e);
+            }
+            if (!up) { msg = q("The PC did not wake up: is Wake-on-LAN on in its BIOS and network card?"); err = true; return; }
+            std::this_thread::sleep_for(std::chrono::seconds(3));   // (Sunshine just started)
+        }
         if (!ml::launch(cfg, e)) { msg = q(e); err = true; }
-    }, [this, id] {
+    }, [this, id, appId, appName, hostName = q(h->host.name)] {
         if (psMessageError_) { psSay(translateMessage(psMessage_), true); return; }
         if (portal_) portal_->closeSession();
-        if (!startCapture("ml:" + id, veyamux::CaptureMode{}, QStringLiteral("@ps"))) psSay(status_, true);
+        if (!startCapture("ml:" + id, veyamux::CaptureMode{}, QStringLiteral("@ps"))) { psSay(status_, true); return; }
+        const QString key = QString("ml:%1:%2").arg(id).arg(appId);
+        rememberRemote(key, {{"service", "moonlight"}, {"tab", 1}, {"host", id}, {"appId", appId},
+                             {"appName", appName}, {"title", appName}, {"sub", hostName}});
+        // its box art from the PC, kept for the start screen
+        std::shared_ptr<MlHostState> hs;
+        for (const auto& x : mlHosts_) if (q(x->host.id) == id) hs = x;
+        if (!hs) return;
+        const QString file = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/covers/moonlight-" +
+                             QString(id).remove(QRegularExpression("[^A-Za-z0-9-]")) + "-" + QString::number(appId) + ".png";
+        std::thread([this, quit = psQuit_, host = hs->host, appId, file, key] {
+            std::string png, e;
+            if (!ml::appAsset(host, appId, png, e)) return;
+            QDir().mkpath(QFileInfo(file).absolutePath());
+            QFile f(file);
+            if (!f.open(QIODevice::WriteOnly) || f.write(png.data(), qint64(png.size())) != qint64(png.size())) return;
+            f.close();
+            if (!quit->load()) quit->post(this, [this, key, file] { updateRemote(key, {{"image", QUrl::fromLocalFile(file).toString()}}); });
+        }).detach();
     });
+}
+
+// Wake-on-LAN by hand (the button on an offline PC), then the PCs are asked again once it had time to start
+void PlayerBridge::mlWake(const QString& id) {
+    std::shared_ptr<MlHostState> h;
+    for (const auto& x : mlHosts_) if (q(x->host.id) == id) h = x;
+    if (!h) return;
+    std::string e;
+    if (!ml::wakeOnLan(h->host, e)) { psSay(translateMessage(q(e)), true); return; }
+    psSay(L("Waking %1... (it shows as online when it is up)", "Vækker %1... (den vises som online, når den er oppe)").arg(q(h->host.name)), false);
+    for (int s : {10, 20, 35, 60}) QTimer::singleShot(s * 1000, this, [this] { if (psBusy_.isEmpty()) mlRefresh(); });
 }
 
 void PlayerBridge::mlResume(const QString& id) {

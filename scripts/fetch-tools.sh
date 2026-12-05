@@ -13,7 +13,7 @@ fetch() {
   local url="$1" file="$2" checksum="$3" tmp
   if [[ -f "$file" ]] && verified "$file" "$checksum"; then return; fi
   tmp=$(mktemp "$file.XXXXXX")
-  if curl --fail --location --silent --show-error --retry 3 -o "$tmp" "$url" && verified "$tmp" "$checksum"; then
+  if curl --fail --location --silent --show-error --retry 5 --retry-delay 3 --retry-all-errors -o "$tmp" "$url" && verified "$tmp" "$checksum"; then
     mv -f "$tmp" "$file"
   else
     rm -f "$tmp"

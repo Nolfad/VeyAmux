@@ -3,25 +3,67 @@
 set -euo pipefail
 
 upstream_url=${UPSTREAM_URL:-https://github.com/8BiTw0LF/VeyAmux.git}
-upstream_branch=${UPSTREAM_BRANCH:-main}
+upstream_ref=${UPSTREAM_REF:-refs/heads/${UPSTREAM_BRANCH:-main}}
+mode=${1:-}
+review_dir=${SYNC_REVIEW_DIR:-}
+review_event=${SYNC_EVENT:-}
 summary() {
     printf '%s\n' "$*"
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; fi
 }
 fail() { summary "$*" >&2; exit 1; }
 
+output() { printf '%s\n' "$@" >> "${GITHUB_OUTPUT:-/dev/stdout}"; }
 result() {
-    printf 'updated=%s\nbase=%s\ncommit=%s\ntag=%s\n' "$1" "$base" "$(git rev-parse HEAD)" "$2" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+    output "status=$3" "updated=$1" "base=$base" "incoming=$incoming" "commit=$(git rev-parse HEAD)" "tag=$2"
+}
+review_required() {
+    summary "$*" >&2
+    # Record only a definitive merge or protected-path conflict. Fetch, tool,
+    # test, and build failures must keep failing and are never cached.
+    if [[ -n $review_dir ]]; then
+        mkdir -p -- "$review_dir"
+        printf 'base=%s\nincoming=%s\n%s\n' "$base" "$incoming" "$*" > "$review_dir/review.txt"
+    fi
+    result false '' review-required
+    exit 2
 }
 [[ -z $(git status --porcelain) ]] || fail 'The fork checkout must be clean before syncing.'
-git check-ref-format "refs/heads/$upstream_branch"
 base=$(git rev-parse HEAD)
-git fetch --no-tags "$upstream_url" "refs/heads/$upstream_branch"
-incoming=$(git rev-parse 'FETCH_HEAD^{commit}')
+case "$mode" in
+    ''|--resolve)
+        case "$upstream_ref" in refs/heads/*|refs/tags/*) ;; *) fail 'Upstream ref must identify a branch or tag.' ;; esac
+        git check-ref-format "$upstream_ref"
+        git fetch --no-tags "$upstream_url" "$upstream_ref"
+        incoming=$(git rev-parse 'FETCH_HEAD^{commit}')
+        if [[ $mode == --resolve ]]; then
+            output "base=$base" "incoming=$incoming" "review_key=sync-review-v1-$base-$incoming"
+            exit 0
+        fi
+        ;;
+    --merge-resolved)
+        [[ ${SYNC_BASE:-} == "$base" ]] || fail 'Resolved fork revision does not match HEAD.'
+        incoming=$(git rev-parse 'FETCH_HEAD^{commit}')
+        [[ ${SYNC_INCOMING:-} == "$incoming" ]] || fail 'Resolved upstream revision does not match FETCH_HEAD.'
+        ;;
+    *) fail 'Use --resolve, --merge-resolved, or no arguments.' ;;
+esac
 if git merge-base --is-ancestor "$incoming" "$base"; then
     summary 'The fork already contains the upstream revision.'
-    result false ''
+    result false '' unchanged
     exit 0
+fi
+# Only an identical immutable fork/upstream pair gets deduplicated, and only
+# for scheduled runs. Explicit dispatch and push-triggered checks always retry.
+if [[ $review_event == schedule && -n $review_dir && -s $review_dir/review.txt ]]; then
+    {
+        if IFS= read -r previous_base && IFS= read -r previous_incoming && [[ $previous_base == "base=$base" && $previous_incoming == "incoming=$incoming" ]]; then
+            summary 'Review still required for this exact fork/upstream pair. No source or release was changed; the previous failure already notified the maintainer.'
+            while IFS= read -r line; do summary "$line"; done
+            result false '' review-pending
+            exit 0
+        fi
+    } < "$review_dir/review.txt"
 fi
 git merge-base "$base" "$incoming" >/dev/null || fail 'No common ancestor. Check out the full fork history before syncing.'
 version=$(git show "$incoming:CMakeLists.txt" | sed -nE 's/^[[:blank:]]*project\([[:blank:]]*veyamux-linux[[:blank:]]+VERSION[[:blank:]]+([0-9]+(\.[0-9]+)+)([[:blank:]].*|\))$/\1/p')
@@ -88,20 +130,20 @@ if [[ -n $(git ls-files -u -- "$meta") ]]; then
     fi
 fi
 conflicts=$(git diff --name-only --diff-filter=U)
-[[ -z $conflicts ]] || fail "Manual merge required. Conflicting files:
+[[ -z $conflicts ]] || review_required "Manual merge required. Conflicting files:
 $conflicts"
 
 # A change to publication permissions or the fork's update channel needs human review.
 protected=(.github/workflows .github/actions scripts/sync-upstream.sh scripts/build-appimage.sh
-           src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridgeUpdate.cpp)
+           src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridgeUpdate.cpp packaging/VeyAmux-Installer.desktop)
 # AppStream release-history updates are expected; the homepage must stay the fork.
 if ! grep -Fq '<url type="homepage">https://github.com/Nolfad/VeyAmux</url>' packaging/veyamux.metainfo.xml; then
-    fail 'Manual review required: the AppStream homepage changed.'
+    review_required 'Manual review required: the AppStream homepage changed.'
 fi
 changed=$(git diff --cached --name-only "$base" -- "${protected[@]}")
-[[ -z $changed ]] || fail "Manual review required for CI, publishing or update-channel changes:
+[[ -z $changed ]] || review_required "Manual review required for CI, publishing or update-channel changes:
 $changed"
 
 "${bot[@]}" commit -m "Sync VeyAmux $version from upstream (${incoming:0:12})"
 summary "Prepared $tag for build validation."
-result true "$tag"
+result true "$tag" updated

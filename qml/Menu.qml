@@ -7,15 +7,19 @@ import "Strings.js" as S
 // out at a fixed design width and scaled with the window height, so it reads the same from the couch on a TV.
 Rectangle {
     id: menu
+    function testScroll(y) { flickArea.contentY = y }   // (screenshots: VEYAMUX_TEST_TAB)
     property var tr: function (k) { return k }
     property bool open: false
     property bool compact: false
     signal closeRequested()
+    signal quitRequested()
 
     // the controller (Main.qml padNav): what it steers, and how LB / RB move between the tabs
     readonly property Item scopeItem: tabContent
     readonly property Flickable flick: flickArea
     readonly property real fit: contentScale
+    // a control inside the scrolling settings (not the header with the tabs): where the controller starts
+    function inContent(t) { for (var p = t; p; p = p.parent) if (p === flickArea.contentItem) return true; return false }
     function switchTab(step) { tab = (tab + step + tabs.length) % tabs.length; flickArea.contentY = 0 }
 
     property int tab: 0
@@ -108,24 +112,26 @@ Rectangle {
             Image { source: Theme.logo; sourceSize: Qt.size(30, 30); width: 30; height: 30; anchors.verticalCenter: parent.verticalCenter }
             Text { font.family: Theme.headFont; font.capitalization: Theme.headCaps ? Font.AllUppercase : Font.MixedCase; text: "VeyAmux"; color: Theme.heading
                 font.pixelSize: 22 * Theme.headScale; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
-            Text { font.family: Theme.font; text: player.appVersion; color: Theme.dim; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
+            Text { font.family: Theme.font; text: player.appVersion; color: Theme.dim; font.pixelSize: 14; anchors.verticalCenter: parent.verticalCenter }
             Rectangle {   // VeyAmux Debug: always visible, so a screenshot shows which build it is
                 visible: player.debugBuild
                 anchors.verticalCenter: parent.verticalCenter
                 width: dbgPill.implicitWidth + 16; height: 22; radius: 11 * Theme.round; color: Theme.warn
-                Text { id: dbgPill; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 12; font.weight: Font.Bold; color: "#1a1020"; text: "DEBUG" }
+                Text { id: dbgPill; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 13; font.weight: Font.Bold; color: "#1a1020"; text: "DEBUG" }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: menu.tab = 6 }
             }
             Rectangle {   // a new version: one click to the System tab
                 visible: player.updateState === "available" || player.updateState === "ready"
                 anchors.verticalCenter: parent.verticalCenter
                 width: updPill.implicitWidth + 20; height: 24; radius: 12 * Theme.round; gradient: Theme.sunset
-                Text { id: updPill; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 12; font.weight: Font.DemiBold; color: Theme.accentInk
+                Text { id: updPill; font.family: Theme.font; anchors.centerIn: parent; font.pixelSize: 13; font.weight: Font.DemiBold; color: Theme.accentInk
                     text: player.updateState === "ready" ? tr("updRestart") : tr("updBanner").replace("%1", player.updateVersion) }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: menu.tab = 5 }
             }
         }
-        IconButton { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; size: 40; source: "icons/close.svg"; onClicked: menu.closeRequested() }
+        Row { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+            IconButton { size: 40; source: "icons/power.svg"; onClicked: menu.quitRequested() }   // Quit VeyAmux
+            IconButton { size: 40; source: "icons/close.svg"; onClicked: menu.closeRequested() } }
     }
 
     // ---------------------------------------------------------------- a game or a video from the Media / Games page:
@@ -152,6 +158,17 @@ Rectangle {
             onClicked: player.retroRewind = !player.retroRewind }
         Text { visible: player.retroActive; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
             text: tr("runAheadHint") + " " + (player.retroRewindOnL2 ? tr("rewindHintL2") : tr("rewindHintKey")) }
+        // arcade: light guns (players 1 and 2 in gun games, from the next start) and the crosshair
+        Item { visible: player.retroArcade; width: parent.width; height: 1 }
+        Btn { visible: player.retroArcade; text: tr("lightgun") + (player.retroLightgun ? " ✓" : ""); opacity: player.retroLightgun ? 1 : 0.6
+            onClicked: player.retroLightgun = !player.retroLightgun }
+        Btn { visible: player.retroArcade && player.retroLightgun; text: tr("crosshair") + (player.retroCrosshair ? " ✓" : ""); opacity: player.retroCrosshair ? 1 : 0.6
+            onClicked: player.retroCrosshair = !player.retroCrosshair }
+        Btn { visible: player.retroArcade && player.retroLightgun
+            text: tr("gunBorder") + ": " + [tr("subsOff"), tr("gunBorderThin"), tr("gunBorderMedium"), tr("gunBorderThick")][player.retroGunBorder]
+            opacity: player.retroGunBorder > 0 ? 1 : 0.6; onClicked: player.retroGunBorder = (player.retroGunBorder + 1) % 4 }
+        Text { visible: player.retroArcade; width: parent.width; wrapMode: Text.Wrap; font.family: Theme.font; color: Theme.dim; font.pixelSize: 12
+            text: tr("lightgunHint") + (player.retroGunInfo !== "" ? " " + tr("lightgunFound") + " " + player.retroGunInfo : "") }
         // the emulator for this system (from the next start), when it has more than one
         Item { visible: player.retroActive && player.retroCores.length > 1; width: parent.width; height: 1 }
         Text { visible: player.retroActive && player.retroCores.length > 1; height: 38; verticalAlignment: Text.AlignVCenter; font.family: Theme.font
@@ -221,9 +238,15 @@ Rectangle {
         // closing what plays (with the controller too): a game, a film from the library, or a capture card, the
         // demo (Abyssal Garden) or a file - back to the start screen
         Item { visible: player.hasMedia || player.retroActive || media.playingFromLibrary; width: parent.width; height: 1 }
+        // a PlayStation stream: its microphone, and closing it as Remote Play's "When the stream ends" says (ask: both
+        // ways side by side; rest mode: the close button puts the console to sleep)
+        Btn { visible: player.psStreaming; text: player.psMic ? tr("psMicOff") : tr("psMicOn"); primary: false
+            onClicked: player.psToggleMic() }
+        Btn { visible: player.psStreaming && player.psOnEnd === 0; text: tr("psRestMode"); onClicked: { menu.closeRequested(); player.psRestMode() } }
         Btn { visible: player.hasMedia || player.retroActive || media.playingFromLibrary; primary: true
-            text: tr(player.retroActive ? "gameQuit" : media.playingFromLibrary ? "mediaStop" : "closeSource")
-            onClicked: { menu.closeRequested(); if (media.playingFromLibrary) media.stopPlayback(); else player.closeMedia() } }
+            text: tr(player.retroActive ? "gameQuit" : media.playingFromLibrary ? "mediaStop"
+                     : player.psStreaming && player.psOnEnd === 1 ? "psRestMode" : "closeSource")
+            onClicked: { menu.closeRequested(); if (media.playingFromLibrary) media.stopPlayback(); else player.stopSource() } }
     }
 
     // ---------------------------------------------------------------- tabs
@@ -243,7 +266,7 @@ Rectangle {
                 Column {
                     anchors.centerIn: parent; spacing: 4
                     Image { source: modelData.icon; width: 22; height: 22; sourceSize: Qt.size(44, 44); anchors.horizontalCenter: parent.horizontalCenter; opacity: sel ? 1 : 0.75 }
-                    Text { font.family: Theme.font; text: tr(modelData.key); color: sel ? Theme.heading : Theme.label; font.pixelSize: 12
+                    Text { font.family: Theme.font; text: tr(modelData.key); color: sel ? Theme.heading : Theme.label; font.pixelSize: 14
                         font.weight: sel ? Font.DemiBold : Font.Normal; anchors.horizontalCenter: parent.horizontalCenter
                         width: Math.min(implicitWidth, tabBar.width / 6 - 4); elide: Text.ElideRight }
                 }
@@ -524,7 +547,7 @@ Rectangle {
                     Item {
                         width: parent.width; height: 22
                         Text { font.family: Theme.font; text: tr("audioIn"); color: Theme.label; font.pixelSize: 16; anchors.verticalCenter: parent.verticalCenter }
-                        Text { font.family: Theme.font; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 13; font.weight: Font.Medium
+                        Text { font.family: Theme.font; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 14; font.weight: Font.Medium
                             color: player.audioActive ? Theme.ok : Theme.muted
                             text: player.audioActive ? (player.muted ? tr("audioInMuted") : tr("audioInOn")) : tr("audioInNone") }
                     }
@@ -587,6 +610,8 @@ Rectangle {
                     visible: menu.tab === 5
                     width: parent.width; spacing: 16
                     property var checks: []
+                    // Quit VeyAmux (also here, for the controller)
+                    Btn { text: tr("quitApp"); onClicked: menu.quitRequested() }
                     // ---- check my setup
                     Column {
                         width: parent.width; spacing: 10
@@ -650,6 +675,10 @@ Rectangle {
                         Title { text: "Steam" }
                         Hint { text: tr("steamHint") }
                         Btn { text: tr("steamAdd"); onClicked: player.addToSteam() }
+                        // the desktop's application menu (KDE, GNOME, the Steam Deck's desktop mode)
+                        Btn { text: player.inAppMenu ? tr("appMenuRemove") : tr("appMenuAdd")
+                            onClicked: player.inAppMenu ? player.removeFromAppMenu() : player.addToAppMenu() }
+                        Hint { text: tr("appMenuHint") }
                         SwitchRow { text: tr("autostart"); checked: player.autostart; onToggled: (v) => player.autostart = v }
                         Hint { text: tr("autostartHint") }
                         Item {
@@ -664,6 +693,18 @@ Rectangle {
                         Title { text: tr("startPageTitle") }
                         Segmented { width: parent.width; model: tr("startPages"); current: ["", "games", "media"].indexOf(player.startPage)
                             onPicked: (i) => player.startPage = ["", "games", "media"][i] }
+                        // the start screen's parts: each can be turned off (no capture card, no interest in films, ...)
+                        Title { text: tr("startParts") }
+                        Repeater {
+                            model: [["capture", "startCapture"], ["remote", "startRemote"], ["games", "startGames"], ["media", "startMedia"], ["demo", "demoTitle"]]
+                            delegate: SwitchRow { required property var modelData; text: tr(modelData[1]); checked: player.startHidden.indexOf(modelData[0]) < 0
+                                onToggled: (v) => player.setStartShown(modelData[0], v) }
+                        }
+                        Hint { text: tr("startPartsHint") }
+                        // the start music (on the start screen and the pages, while nothing plays)
+                        SwitchRow { text: tr("musicSetting"); checked: player.musicOn; onToggled: (v) => player.musicOn = v }
+                        SwitchRow { text: tr("animBgSetting"); checked: player.animatedBackground; onToggled: (v) => player.animatedBackground = v }
+                        Hint { text: tr("musicHint") }
                         // a click or tap on the picture, and the touchscreen
                         Title { text: tr("clickTitle") }
                         Segmented { width: parent.width; model: tr("clickModes"); current: player.clickAction; onPicked: (i) => player.clickAction = i }
@@ -783,7 +824,7 @@ Rectangle {
                             onToggled: (v) => { player.gpuCounters = v; cntText.text = player.gpuCounterText() } }
                         Hint { text: player.gpuCountersAvailable ? tr("dbgCountersHint") : tr("dbgCountersNone") }
                         Text { id: cntText; visible: player.gpuCounters && text !== ""; width: parent.width; wrapMode: Text.Wrap
-                            font.family: "monospace"; font.pixelSize: 12; color: Theme.label }
+                            font.family: "monospace"; font.pixelSize: 13; color: Theme.label }
                         Btn { visible: player.gpuCounters; text: tr("dbgCountersRead"); onClicked: cntText.text = player.gpuCounterText() }
                     }
                     Sep {}
@@ -799,7 +840,7 @@ Rectangle {
                                 width: dbgPage.width; spacing: 2
                                 SwitchRow { text: modelData.title; checked: modelData.on
                                     onToggled: (v) => { player.setDebugSwitch(modelData.env, v); dbgPage.switches = player.debugSwitches() } }
-                                Hint { text: modelData.detail; font.pixelSize: 12 }
+                                Hint { text: modelData.detail; font.pixelSize: 13 }
                             }
                         }
                         Btn { visible: player.debugRestartNeeded; text: tr("dbgRestart"); primary: true; onClicked: player.restartApp() }

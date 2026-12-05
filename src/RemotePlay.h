@@ -49,8 +49,17 @@ std::vector<Console> consoles();
 
 // ---- PSN account ID: the login page to open in a browser, and the account ID (base64) from the address the browser
 // ends on after logging in (https://remoteplay.dl.playstation.net/remoteplay/redirect?code=...). Blocking (network).
-std::string psnLoginUrl();
-bool psnAccountId(const std::string& redirectUrl, std::string& accountIdBase64, std::string& error);
+// clientDuid: this PC's device ID for PSN (newClientDuid(), kept by the caller): a sign-in made with it also gives the
+// token that Remote Play over the internet needs. refreshToken: that token's refresh token (secret, kept by the caller).
+std::string psnLoginUrl(const std::string& clientDuid);
+bool psnAccountId(const std::string& redirectUrl, std::string& accountIdBase64, std::string& refreshToken, std::string& error);
+std::string newClientDuid();
+
+// ---- Remote Play over the internet (PSN's hole punching, as chiaki-ng does it): asks PSN for the account's consoles,
+// finds this one (by its name; the only one of its kind otherwise), and opens the connection through both routers.
+// Blocking, up to about 30 s. refreshToken is used and replaced. The result goes into StreamConfig::internet.
+bool prepareInternet(const Registered& console, std::string& refreshToken, void*& session, std::string& error);
+void dropInternet(void* session);   // a prepared connection that will not be used
 
 // ---- registration (blocking, up to ~30 s): `pin` = the 8 digits the console shows. A console that never answered the
 // search can be registered by its address: id empty, ps5 as chosen; the id is then the console's MAC from the answer.
@@ -63,10 +72,17 @@ bool wake(const Registered& r, std::string& error);
 // ---- streaming
 struct StreamConfig {
     Registered console;
-    int height = 1080;       // 720 or 1080
+    int height = 1080;       // 360, 540, 720 or 1080
     int fps = 60;            // 30 or 60
     bool hdr = false;        // PS5 only: H.265 HDR (10-bit PQ)
     std::string passcode;    // the console's 4-digit login passcode, if it has one
+    int bitrate = 0;         // kbit/s; 0: chiaki's own for the size (PS5 1080p: 30000)
+    int haptics = 2;         // DualSense on a PS5: 0 off, 1 as rumble, 2 haptics
+    double vibration = 1.0;  // strength of the haptics and the rumble, 0..1
+    bool motion = true;      // the controller's (or a Steam Deck's) gyro and accelerometer to the console
+    bool handheldPads = true;   // a Steam Deck's trackpads / a handheld's touchpad as the PlayStation touchpad
+    void* internet = nullptr;        // prepareInternet()'s connection: the stream goes over the internet
+    std::string accountIdBase64;     // needed over the internet
 };
 // The console the next "ps:<id>" capture connects to (set by the UI before startCapture).
 void setStreamConfig(const StreamConfig& cfg);
@@ -99,6 +115,17 @@ void setController(uint32_t buttons, double lx, double ly, double rx, double ry,
 // rumble from the game: low / high frequency motor 0..255
 void setRumbleCallback(std::function<void(int low, int high)> cb);
 bool active();
+// the console of the running stream into rest mode (PlayStation's own "rest mode" from Remote Play; it cannot turn
+// itself fully off this way)
+bool gotoBed(std::string& error);
+// the controller's touchpad from VeyAmux's picture (touchscreen or mouse): finger 0 or 1, x / y 0..1 across the pad
+void touch(int finger, bool down, double x, double y);
+void touchClick();   // the touchpad pressed briefly (a tap on the picture)
+// the PS5's microphone: this PC's default input, sent while on (connected to the console the first time)
+bool setMicrophone(bool on, std::string& error);
+bool microphoneOn();
+// the console's video packets received so far (all streams; for "no picture" checks)
+uint64_t videoPackets();
 // for the frame-time overlay (F3): what can be measured of the delay between the console and VeyAmux
 struct Stats {
     bool active = false;

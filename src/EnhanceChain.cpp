@@ -55,6 +55,7 @@ EnhanceChain::~EnhanceChain() {
     ctx_.destroy(nisUsm_);
     ctx_.destroy(nisStaging_);
     ctx_.destroy(fgOut_);
+    for (ImageRes& e : fgExtra_) ctx_.destroy(e);
     ctx_.destroy(disp_);
     for (ImageRes* i : {&hudState_, &hudPrev_[0], &hudPrev_[1], &hudOut_}) ctx_.destroy(*i);
     nrMotion_.reset();
@@ -609,6 +610,9 @@ bool EnhanceChain::recordLive(VkCommandBuffer cb, int slot, const LiveInput& in,
     if (!ensureLive(in.w, in.h, ow, oh, error, dw, dh, in.reuse ? 0 : in.size)) return false;
     if (in.reuse && !uploadValid_) { error.clear(); return false; }   // the images were just made again
     hudLock_ = s.hudLock;
+    fgInterp_ = s.frameGen == FrameGenMode::VeyAmux ? int(s.fgNeural == 2 ? FsrFrameGen::kMihawk : FsrFrameGen::kVeyAmux) : s.fgInterp;
+    fgNeural_ = s.fgNeural;
+    fgMult_ = std::clamp(s.fgMult, 2, 4);
     collectRetired();
     if (in.fmt == LiveInput::P010 && !rawY16_.image) {   // HDR capture: 16-bit planes, created on first use
         const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -830,6 +834,7 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
     if (disp_.width != out8_.width || disp_.height != out8_.height || !disp_.image || !fgOut_.image) {
         retire(fgOut_);   // Qt may still be drawing the old display image: freed a few frames later
         retire(disp_);
+        for (ImageRes& e : fgExtra_) retire(e), e = ImageRes{};
         fgOut_ = ImageRes{};
         disp_ = ImageRes{};
         const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
@@ -843,6 +848,26 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
         ++liveGen_;
     }
     if (!fgActive_) { fgActive_ = true; fgReset_ = true; ++liveGen_; if (std::getenv("VEYAMUX_DEBUG_FG")) std::fprintf(stderr, "FG: on (%ux%u, HUD lock %d)\n", out8_.width, out8_.height, int(hudLock_)); }
+    // The NVIDIA backend is a separate 2x pipeline; only the upstream FSR /
+    // VeyAmux / Mihawk backend can generate extra in-between frames.
+    int extraN = 0;
+    if (!nvidia) {
+        if (!fg_) fg_ = std::make_unique<FsrFrameGen>(ctx_, dir_);
+        if (fg_->interpolator() != fgInterp_) { fg_->setInterpolator(fgInterp_); fgReset_ = true; }
+        fg_->setNeuralAssist(fgNeural_ == 1);
+        extraN = (fgInterp_ == FsrFrameGen::kVeyAmux || fgInterp_ == FsrFrameGen::kMihawk) ? std::min(fgMult_, fgMultLimit_) - 2 : 0;
+        if (extraN > 0) {
+            const VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            for (int i = 0; i < extraN; ++i) if (!fgExtra_[i].image) {
+                fgExtra_[i] = ctx_.createImage(out8_.width, out8_.height, VK_FORMAT_R8G8B8A8_UNORM, u);
+                if (fgExtra_[i].image) ctx_.transitionToGeneral(fgExtra_[i].image);
+                else { extraN = 0; break; }   // (no memory: 2x)
+            }
+        }
+        extraN = std::max(extraN, 0);
+        const ImageRes* extras[2] = {&fgExtra_[0], &fgExtra_[1]};
+        fg_->setExtraOutputs(extras, extraN);
+    }
     ctx_.computeBarrier();
     bool reset = fgReset_;
     std::string err;
@@ -862,7 +887,6 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
         if (!ok) err = nvidiaVfg_->error();
         reset = !generated;
     } else {
-        if (!fg_) fg_ = std::make_unique<FsrFrameGen>(ctx_, dir_);
         ok = fg_->record(cb, out8_, fgOut_, reset, frameMs_, err, outPq_, frameNits_);
     }
     if (!ok) {
@@ -908,11 +932,28 @@ bool EnhanceChain::recordFg(VkCommandBuffer cb, bool nvidia, std::chrono::steady
     timer_.mark(cb, GpuTimer::FrameGen);   // FSR frame generation (+ HUD lock)
     copyToDisplay(cb, reset ? out8_ : *shown);
     fgRealPending_ = !reset;
+    fgExtraN_ = reset ? 0 : extraN;
+    fgNextExtra_ = 0;
     return true;
+}
+
+// HUD lock for a later in-between frame (3x / 4x), when it is shown: its static pixels from the real frame
+const ImageRes& EnhanceChain::hudFor(const ImageRes& gen) {
+    if (!hudLock_ || !hudState_.image || !hudOut_.image) return gen;
+    ctx_.computeBarrier();
+    struct { uint32_t w, h, p0, p1; } cp{out8_.width, out8_.height, 0, 0};
+    run("LxHudCompose", {&gen, &out8_, &hudState_}, {&hudOut_}, &cp, sizeof cp, int(out8_.width), int(out8_.height), 16);
+    ctx_.computeBarrier();
+    return hudOut_;
 }
 
 void EnhanceChain::recordShowReal(VkCommandBuffer cb) {
     if (!fgActive_ || !fgRealPending_) return;
+    if (fgNextExtra_ < fgExtraN_) {   // 3x / 4x: the next in-between frame first
+        ctx_.continueExternal(cb);
+        copyToDisplay(cb, hudFor(fgExtra_[fgNextExtra_++]));
+        return;
+    }
     copyToDisplay(cb, out8_);
     fgRealPending_ = false;
     if (std::getenv("VEYAMUX_DEBUG_FG")) { static int n = 0; if (++n % 30 == 0) std::fprintf(stderr, "FG: %d real frames shown after generated ones\n", n); }

@@ -83,10 +83,10 @@ Item {
         color: sel ? Theme.accentSoft : (ma.containsMouse ? Theme.border : Theme.surface)
         border.color: sel ? Theme.accent : "transparent"
         Text { font.family: Theme.font; anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: row.rightPad }
-            text: row.text; color: row.sel ? Theme.heading : Theme.text; font.pixelSize: 13; elide: Text.ElideRight }
+            text: row.text; color: row.sel ? Theme.heading : Theme.text; font.pixelSize: 14; elide: Text.ElideRight }
         MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: row.clicked() }
     }
-    component Section: Text { font.family: Theme.font; color: Theme.label; font.pixelSize: 12; font.weight: Font.Medium }
+    component Section: Text { font.family: Theme.font; color: Theme.label; font.pixelSize: 13; font.weight: Font.Medium }
 
     Rectangle {
         id: card
@@ -107,10 +107,10 @@ Item {
                 Repeater { model: dlg.devices
                     Row_ { text: modelData.path === "screencast" ? modelData.name : modelData.name + "  (" + modelData.path + ")"
                         sel: index === dlg.devIdx; onClicked: dlg.pickDevice(index) } }
-                Text { font.family: Theme.font; visible: dlg.cardCount <= 0; text: tr("noDevices") + (dlg.help !== "" ? "\n" + dlg.help : ""); color: Theme.warn; font.pixelSize: 13; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15 }
+                Text { font.family: Theme.font; visible: dlg.cardCount <= 0; text: tr("noDevices") + (dlg.help !== "" ? "\n" + dlg.help : ""); color: Theme.warn; font.pixelSize: 14; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15 }
             }
 
-            Text { font.family: Theme.font; visible: dlg.isShare; text: tr("screenShareHint"); color: Theme.muted; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15 }
+            Text { font.family: Theme.font; visible: dlg.isShare; text: tr("screenShareHint"); color: Theme.muted; font.pixelSize: 13; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15 }
             Section { text: tr("mode"); visible: dlg.modes.length > 0 }
             Flickable {
                 visible: dlg.modes.length > 0
@@ -140,10 +140,10 @@ Item {
             }
             Text { font.family: Theme.font; visible: dlg.modes.length > 0; width: parent.width; wrapMode: Text.Wrap
                 text: dlg.favFull ? tr("favoritesFull").arg(player.maxFavoriteModes()) : tr("favoritesHint").arg(player.maxFavoriteModes())
-                color: dlg.favFull ? Theme.warn : Theme.muted; font.pixelSize: 11; lineHeight: 1.15 }
+                color: dlg.favFull ? Theme.warn : Theme.muted; font.pixelSize: 12; lineHeight: 1.15 }
             // measures the card's modes on this PC (USB, graphics card, CPU) instead of guessing from the list
             Text { font.family: Theme.font; visible: dlg.modes.length > 1 && !dlg.isShare; text: tr("sigButton"); color: Theme.accent
-                font.pixelSize: 12; font.weight: Font.DemiBold
+                font.pixelSize: 13; font.weight: Font.DemiBold
                 MouseArea { anchors { fill: parent; margins: -4 } cursorShape: Qt.PointingHandCursor; onClicked: dlg.testView = true } }
 
             // a compressed mode where the card has an uncompressed one (after PushFPS 4.1): said, never switched for you
@@ -157,8 +157,8 @@ Item {
                     id: adviceCol
                     anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                     spacing: 6
-                    Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; text: parent.parent.advice; color: Theme.text; font.pixelSize: 12; lineHeight: 1.15 }
-                    Text { font.family: Theme.font; visible: parent.parent.better >= 0; text: tr("useUncompressed"); color: Theme.accent; font.pixelSize: 12; font.weight: Font.DemiBold
+                    Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; text: parent.parent.advice; color: Theme.text; font.pixelSize: 13; lineHeight: 1.15 }
+                    Text { font.family: Theme.font; visible: parent.parent.better >= 0; text: tr("useUncompressed"); color: Theme.accent; font.pixelSize: 13; font.weight: Font.DemiBold
                         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dlg.modeIdx = parent.parent.parent.better } }
                 }
             }
@@ -176,17 +176,17 @@ Item {
             visible: !dlg.testView
             anchors { left: parent.left; bottom: parent.bottom; margins: 22 }
             width: psT.implicitWidth + 28; height: 38; radius: 10 * Theme.round; color: m0.containsMouse ? Theme.surfaceHover : Theme.surface
-            Text { id: psT; font.family: Theme.font; anchors.centerIn: parent; text: tr("remotePlayTitle"); color: Theme.text; font.pixelSize: 13 }
+            Text { id: psT; font.family: Theme.font; anchors.centerIn: parent; text: tr("remotePlayTitle"); color: Theme.text; font.pixelSize: 14 }
             MouseArea { id: m0; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { dlg.visible = false; dlg.closed(); dlg.remotePlay() } } }
         Row {
             visible: !dlg.testView
             anchors { right: parent.right; bottom: parent.bottom; margins: 22 }
             spacing: 8
             Rectangle { width: 96; height: 38; radius: 10 * Theme.round; color: m1.containsMouse ? Theme.surfaceHover : Theme.surface
-                Text { font.family: Theme.font; anchors.centerIn: parent; text: tr("refresh"); color: Theme.text; font.pixelSize: 13 }
+                Text { font.family: Theme.font; anchors.centerIn: parent; text: tr("refresh"); color: Theme.text; font.pixelSize: 14 }
                 MouseArea { id: m1; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dlg.refresh() } }
             Rectangle { width: 96; height: 38; radius: 10 * Theme.round; color: m2.containsMouse ? Theme.surfaceHover : Theme.surface
-                Text { font.family: Theme.font; anchors.centerIn: parent; text: tr("cancel"); color: Theme.text; font.pixelSize: 13 }
+                Text { font.family: Theme.font; anchors.centerIn: parent; text: tr("cancel"); color: Theme.text; font.pixelSize: 14 }
                 MouseArea { id: m2; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dlg.closeDialog() } }
             Rectangle { width: 120; height: 38; radius: 10 * Theme.round; opacity: dlg.devices.length > 0 && (dlg.modes.length > 0 || dlg.isShare) ? 1 : 0.4
                 color: m3.containsMouse ? Theme.accentHover : Theme.accent
@@ -209,13 +209,13 @@ Item {
                 width: parent.width; spacing: 8
                 Text { font.family: Theme.headFont; width: parent.width; elide: Text.ElideRight; font.capitalization: Theme.headCaps ? Font.AllUppercase : Font.MixedCase
                     text: tr("sigTitle"); color: Theme.heading; font.pixelSize: 20 * Theme.headScale; font.weight: Font.DemiBold }
-                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15; font.pixelSize: 12; color: Theme.muted
+                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.15; font.pixelSize: 13; color: Theme.muted
                     visible: sigView.results.length === 0 || player.signalTestRunning; text: tr("sigIntro") }
                 Rectangle { visible: player.signalTestRunning; width: parent.width; height: 6; radius: 3; color: Theme.surface
                     Rectangle { width: parent.width * player.signalTestProgress; height: parent.height; radius: 3; color: Theme.accent
                         Behavior on width { NumberAnimation { duration: 300 } } } }
                 Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; visible: text !== ""; text: player.signalTestText
-                    color: Theme.text; font.pixelSize: 13; font.weight: Font.Medium; lineHeight: 1.15 }
+                    color: Theme.text; font.pixelSize: 14; font.weight: Font.Medium; lineHeight: 1.15 }
             }
             Flickable {
                 anchors { left: parent.left; right: parent.right; top: sigHead.bottom; topMargin: 10; bottom: sigNote.top; bottomMargin: 8 }
@@ -230,13 +230,13 @@ Item {
                             Column { id: rc
                                 anchors { left: parent.left; right: useBtn.left; top: parent.top; margins: 8; rightMargin: 8 }
                                 spacing: 3
-                                Text { font.family: Theme.font; width: parent.width; elide: Text.ElideRight; text: modelData.label; color: Theme.heading; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                Text { font.family: Theme.font; width: parent.width; elide: Text.ElideRight; text: modelData.label; color: Theme.heading; font.pixelSize: 14; font.weight: Font.DemiBold }
                                 Flow { width: parent.width; spacing: 4; visible: modelData.tags.length > 0
                                     Repeater { model: modelData.tags
                                         Rectangle { height: 18; width: tagT.implicitWidth + 12; radius: 9; color: Theme.surfaceDeep; border.color: Theme.accent
                                             Text { id: tagT; anchors.centerIn: parent; font.family: Theme.font; text: modelData; color: Theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold } } } }
-                                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; visible: text !== ""; text: modelData.stats; color: Theme.text; font.pixelSize: 11; lineHeight: 1.1 }
-                                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; visible: text !== ""; text: modelData.flag; color: modelData.keepsUp ? Theme.muted : Theme.warn; font.pixelSize: 11; lineHeight: 1.1 }
+                                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; visible: text !== ""; text: modelData.stats; color: Theme.text; font.pixelSize: 12; lineHeight: 1.1 }
+                                Text { font.family: Theme.font; width: parent.width; wrapMode: Text.Wrap; visible: text !== ""; text: modelData.flag; color: modelData.keepsUp ? Theme.muted : Theme.warn; font.pixelSize: 12; lineHeight: 1.1 }
                             }
                             Text { id: favS
                                 anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
@@ -249,7 +249,7 @@ Item {
                                 anchors { right: favS.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
                                 width: visible ? useT.implicitWidth + 22 : 0; height: 30; radius: 8 * Theme.round
                                 color: modelData.recommended ? (uMa.containsMouse ? Theme.accentHover : Theme.accent) : (uMa.containsMouse ? Theme.surfaceHover : Theme.surfaceDeep)
-                                Text { id: useT; anchors.centerIn: parent; font.family: Theme.font; text: tr("sigUse"); font.pixelSize: 12; font.weight: Font.DemiBold
+                                Text { id: useT; anchors.centerIn: parent; font.family: Theme.font; text: tr("sigUse"); font.pixelSize: 13; font.weight: Font.DemiBold
                                     color: modelData.recommended ? Theme.accentInk : Theme.text }
                                 MouseArea { id: uMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                     onClicked: if (player.useSignalResult(index)) { dlg.testView = false; dlg.visible = false; dlg.closed() } } }
@@ -263,7 +263,7 @@ Item {
                 anchors { right: parent.right; bottom: parent.bottom }
                 spacing: 8
                 Rectangle { width: Math.max(96, bT.implicitWidth + 28); height: 38; radius: 10 * Theme.round; color: bMa.containsMouse ? Theme.surfaceHover : Theme.surface
-                    Text { id: bT; font.family: Theme.font; anchors.centerIn: parent; text: player.signalTestRunning ? tr("sigStop") : tr("sigBack"); color: Theme.text; font.pixelSize: 13 }
+                    Text { id: bT; font.family: Theme.font; anchors.centerIn: parent; text: player.signalTestRunning ? tr("sigStop") : tr("sigBack"); color: Theme.text; font.pixelSize: 14 }
                     MouseArea { id: bMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: { if (player.signalTestRunning) player.stopSignalTest(); else { dlg.testView = false; dlg.favFull = false; dlg.modes = player.captureModes(dlg.devices[dlg.devIdx].path) } } } }
                 Rectangle { visible: !player.signalTestRunning; width: Math.max(120, sT.implicitWidth + 28); height: 38; radius: 10 * Theme.round

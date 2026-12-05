@@ -208,4 +208,26 @@ void configureEnvironment(bool enable) {
     }
 }
 
+QString afmfLayer() {
+    for (const QString& dir : layerDirsImpl()) {
+        const QDir d(dir);
+        for (const QFileInfo& fi : d.entryInfoList({"*.json"}, QDir::Files)) {
+            if (fi.size() > 64 * 1024) continue;
+            QFile f(fi.absoluteFilePath());
+            if (f.open(QIODevice::ReadOnly) && f.readAll().contains("VK_LAYER_AFMF")) return fi.absoluteFilePath();
+        }
+    }
+    return {};
+}
+
+void configureAfmf(bool enable) {
+    if (enable) {
+        qputenv("AFMF_ENABLE", "1");
+        qunsetenv("DISABLE_AFMF");
+    } else {
+        qunsetenv("AFMF_ENABLE");
+        qputenv("DISABLE_AFMF", "1");
+    }
+}
+
 } // namespace lsfg

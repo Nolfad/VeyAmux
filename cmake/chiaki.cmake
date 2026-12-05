@@ -4,7 +4,6 @@
 set(CHIAKI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/chiaki-ng")
 
 find_package(OpenSSL REQUIRED)
-find_package(CURL REQUIRED)
 pkg_check_modules(CHIAKI_DEPS REQUIRED IMPORTED_TARGET opus json-c miniupnpc libevent)
 
 # gf-complete + jerasure (Reed-Solomon FEC for the video stream)

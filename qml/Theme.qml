@@ -22,10 +22,11 @@ QtObject {
             border: "#2effffff", line: "#2e1f46",
             accent: "#ff3d8e", accentHover: "#ff63a6", accent2: "#ff9d3d", accent3: "#3fe0d0",
             accentSoft: "#33ff3d8e", accentLine: "#66ff3d8e", accentInk: "#1a0711",
-            heading: "#ffffff", text: "#f2e9ff", label: "#cdb9ea", muted: "#a28dc4", dim: "#7a689e",
+            heading: "#ffffff", text: "#f2e9ff", label: "#cdb9ea", muted: "#bfaee0", dim: "#a593c9",
             warn: "#ffb36b", ok: "#5ff0c8", okLine: "#555ff0c8", toast: "#e61a1029", live: "#ff3d6e",
             g0: "#ff3d8e", g1: "#ff9d3d", g0h: "#ff63a6", g1h: "#ffb25e",
-            round: 1.0, edge: 0, font: "", headFont: "", headScale: 1.0, headCaps: false
+            round: 1.0, edge: 0, font: "", headFont: "", headScale: 1.0, headCaps: false,
+            icon: "#ffffff", barTop: "#000d0716", barMid: "#700d0716", barBottom: "#e80d0716", barSolid: false
         },
         code: {
             title: "Code",
@@ -33,10 +34,11 @@ QtObject {
             border: "#3300ff41", line: "#0c2b14",
             accent: "#00ff41", accentHover: "#5cff7f", accent2: "#00b82e", accent3: "#9dffb5",
             accentSoft: "#2600ff41", accentLine: "#6600ff41", accentInk: "#001405",
-            heading: "#d4ffde", text: "#b6f7c5", label: "#6fe08f", muted: "#3fa85c", dim: "#2a7a41",
+            heading: "#d4ffde", text: "#b6f7c5", label: "#6fe08f", muted: "#5cd47e", dim: "#43b062",
             warn: "#d8ff3d", ok: "#00ff41", okLine: "#5500ff41", toast: "#e6030f06", live: "#ff3b3b",
             g0: "#00ff41", g1: "#00b82e", g0h: "#5cff7f", g1h: "#1fd94a",
-            round: 0.45, edge: 0, font: "monospace", headFont: "monospace", headScale: 0.9, headCaps: false
+            round: 0.45, edge: 0, font: "monospace", headFont: "monospace", headScale: 0.9, headCaps: false,
+            icon: "#3dff6e", barTop: "#00000000", barMid: "#90000000", barBottom: "#f0000000", barSolid: false
         },
         inferno: {
             title: "Inferno",
@@ -44,10 +46,11 @@ QtObject {
             border: "#33ffb08a", line: "#3a1410",
             accent: "#d6181e", accentHover: "#f0292e", accent2: "#ff7a1a", accent3: "#ffb347",
             accentSoft: "#33d6181e", accentLine: "#66d6181e", accentInk: "#fff3ea",
-            heading: "#fff3ea", text: "#f2ddd2", label: "#d9a796", muted: "#a87768", dim: "#7a5045",
+            heading: "#fff3ea", text: "#f2ddd2", label: "#d9a796", muted: "#cf9f8f", dim: "#b5877a",
             warn: "#ffb347", ok: "#ffb347", okLine: "#55ffb347", toast: "#e61a0806", live: "#ff3030",
             g0: "#a3080c", g1: "#e8550f", g0h: "#c41015", g1h: "#ff6a1c",
-            round: 0.6, edge: 0, font: "", headFont: "Cinzel", headScale: 1.0, headCaps: false
+            round: 0.6, edge: 0, font: "", headFont: "Cinzel", headScale: 1.0, headCaps: false,
+            icon: "#ffd2a8", barTop: "#000a0404", barMid: "#802a0a05", barBottom: "#f01a0604", barSolid: false
         },
         retro: {
             title: "Retro",
@@ -55,16 +58,21 @@ QtObject {
             border: "#000000", line: "#3c3c3c",
             accent: "#e3262e", accentHover: "#ff3a40", accent2: "#e3262e", accent3: "#b8b8b8",
             accentSoft: "#40e3262e", accentLine: "#99e3262e", accentInk: "#ffffff",
-            heading: "#ffffff", text: "#ececec", label: "#c4c4c4", muted: "#9a9a9a", dim: "#6e6e6e",
+            heading: "#ffffff", text: "#ececec", label: "#c4c4c4", muted: "#bdbdbd", dim: "#a3a3a3",
             warn: "#ffd23f", ok: "#7cdc5a", okLine: "#557cdc5a", toast: "#2b2b2b", live: "#e3262e",
             g0: "#e3262e", g1: "#e3262e", g0h: "#ff3a40", g1h: "#ff3a40",
-            round: 0.0, edge: 2, font: "", headFont: "Press Start 2P", headScale: 0.55, headCaps: true
+            round: 0.0, edge: 2, font: "", headFont: "Press Start 2P", headScale: 0.55, headCaps: true,
+            icon: "#ececec", barTop: "#2b2b2b", barMid: "#2b2b2b", barBottom: "#2b2b2b", barSolid: true
         }
     })
     readonly property var p: palettes[name] || palettes.vice
     readonly property string title: p.title
 
     readonly property color bg: p.bg                     // window / empty state
+    // text straight on the start screen's background (Retro's is light beige plastic: dark text there)
+    readonly property color onBackHeading: name === "retro" ? "#2b2b2b" : heading
+    readonly property color onBackLabel: name === "retro" ? "#3c3c3c" : label
+    readonly property color onBackDim: name === "retro" ? "#46423b" : dim
     readonly property color panel: p.panel               // menu background (slightly see-through)
     readonly property color surface: p.surface           // buttons, segments, fields
     readonly property color surfaceHover: p.surfaceHover
@@ -94,6 +102,12 @@ QtObject {
     readonly property color overlay: Qt.rgba(Qt.color(p.bg).r, Qt.color(p.bg).g, Qt.color(p.bg).b, 0.78)
 
     // shapes and fonts
+    // the bottom bar while something plays, and the icons' colour
+    readonly property color icon: p.icon
+    readonly property color barTop: p.barTop
+    readonly property color barMid: p.barMid
+    readonly property color barBottom: p.barBottom
+    readonly property bool barSolid: p.barSolid          // retro: a solid console-grey panel with a hard edge
     readonly property real round: p.round                // corner radius factor (retro: square)
     readonly property int edge: p.edge                   // hard button edge in px (retro), 0 = none
     readonly property string font: p.font !== "" ? p.font : Qt.application.font.family

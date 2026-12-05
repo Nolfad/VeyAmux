@@ -99,7 +99,9 @@ public:
     // Split a Qt frame into an app-owned producer and Qt's consumer on the same queue.
     bool beginInteropFrame(int slot, std::string& error);
     bool submitInterop(VkSemaphore signal, std::string& error);
-    void resumeExternal(VkCommandBuffer cb) { active_ = cb; }
+    // Record into another command buffer of the same frame (slot): its descriptor sets come from the same pool.
+    void continueExternal(VkCommandBuffer cb) { active_ = cb; }
+    void resumeExternal(VkCommandBuffer cb) { continueExternal(cb); }
     int slot() const { return slot_; }   // the slot of the frame being recorded (its earlier use has finished)
     // A device-local buffer (not mapped), e.g. scratch memory for FSR 4. Free with vkDestroyBuffer + vkFreeMemory.
     bool createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buf, VkDeviceMemory& mem);

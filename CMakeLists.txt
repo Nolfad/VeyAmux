@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(veyamux-linux VERSION 2.2.2 LANGUAGES C CXX)
+project(veyamux-linux VERSION 2.5.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,7 +64,7 @@ endforeach()
 foreach(q MEDIUM HIGH ULTRA)
   veyamux_spv(AaSmaaWeights${q} "${ORIG_SHADERS}/AaSmaaWeights.hlsl" -DSMAA_PRESET_${q})
 endforeach()
-foreach(s LxEnhance LxYuv LxLuma LxLkLevel LxMvFill LxDownscale LxMvSelect LxNlm LxTemporalNr LxP010 LxHdrRgb LxNv12 LxPqOut LxStatic LxDetail LxCrtGeom LxPixelGrid LxDeflicker LxFit LxHudUpdate LxHudCompose LxCompare)
+foreach(s LxEnhance LxYuv LxLuma LxLkLevel LxMvFill LxDownscale LxMvSelect LxNlm LxTemporalNr LxP010 LxHdrRgb LxNv12 LxPqOut LxStatic LxDetail LxCrtGeom LxPixelGrid LxDeflicker LxFit LxHudUpdate LxHudCompose LxCompare LxAfmf LxInterp)
   veyamux_spv(${s} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}.hlsl")
 endforeach()
 # AMD FSR 1 (EASU + RCAS) from the FidelityFX SDK headers
@@ -117,6 +117,17 @@ target_link_libraries(veyamux_ffx PUBLIC Vulkan::Vulkan)
 find_package(Threads REQUIRED)
 add_library(veyamux_core STATIC third_party/smaa/SmaaLookupTables.cpp src/VkContext.cpp src/EnhanceChain.cpp src/GpuTimer.cpp src/NvidiaVfg.cpp src/GpuCounters.cpp src/Fsr4Upscaler.cpp src/FsrUpscaler.cpp src/FsrFrameGen.cpp src/MotionEstimator.cpp)
 target_compile_definitions(veyamux_core PUBLIC VEYAMUX_GIT_SHA="${VEYAMUX_GIT_SHA}" VEYAMUX_BUILD_NUMBER=${VEYAMUX_BUILD_NUMBER})
+# MihawkGen's neural frame generation (GPL-3.0-or-later, third_party/mihawkgen/VEYAMUX.md): its flow and mask are
+# candidates in VeyAmux's own interpolation, and it can make the in-between frames itself (Debug)
+add_library(veyamux_mihawkgen STATIC third_party/mihawkgen/src/fg_common.cpp third_party/mihawkgen/src/fg_vulkan.cpp
+            third_party/mihawkgen/src/fg_neural.cpp third_party/mihawkgen/src/fg_splat.cpp)
+target_include_directories(veyamux_mihawkgen PUBLIC third_party/mihawkgen/include PRIVATE third_party/mihawkgen/src)
+target_compile_definitions(veyamux_mihawkgen PUBLIC FG_INPUT_LAYOUT=VK_IMAGE_LAYOUT_GENERAL)
+target_compile_options(veyamux_mihawkgen PRIVATE -w)
+target_link_libraries(veyamux_mihawkgen PUBLIC Vulkan::Vulkan)
+target_link_libraries(veyamux_core PUBLIC veyamux_mihawkgen)
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
+configure_file(third_party/mihawkgen/models/network.fgw "${CMAKE_BINARY_DIR}/shaders/mihawkgen.fgw" COPYONLY)
 if(VEYAMUX_DEBUG_BUILD)
   target_compile_definitions(veyamux_core PUBLIC VEYAMUX_DEBUG_BUILD=1)
 endif()
@@ -138,6 +149,7 @@ add_dependencies(veyamux-selftest veyamux_shaders)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse-simple libpulse)
 # ---- chiaki-ng (PlayStation Remote Play, AGPL-3.0) ----
+include(cmake/curl.cmake)
 include(cmake/chiaki.cmake)
 # ---- moonlight-common-c (Moonlight / Sunshine streaming, GPL-3.0) ----
 include(cmake/moonlight.cmake)
@@ -151,8 +163,7 @@ target_include_directories(veyamux_rcheevos PUBLIC third_party/rcheevos/include 
 target_compile_definitions(veyamux_rcheevos PUBLIC RC_CLIENT_SUPPORTS_HASH RC_DISABLE_LUA)
 set_target_properties(veyamux_rcheevos PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 99)
 target_compile_options(veyamux_rcheevos PRIVATE -w)
-find_package(CURL REQUIRED)
-add_library(veyamux_media STATIC src/MediaEngine.cpp src/CaptureSource.cpp src/DemoSource.cpp src/RemotePlay.cpp src/Moonlight.cpp src/Gfn.cpp src/Xcloud.cpp src/DualSense.cpp src/Libretro.cpp src/RetroRemote.cpp src/Achievements.cpp src/RetroGl.cpp src/Subtitles.cpp src/ContentProbe.cpp src/Recorder.cpp src/ScreenCast.cpp src/PulseDevices.cpp src/AudioMeter.cpp)
+add_library(veyamux_media STATIC src/MediaEngine.cpp src/CaptureSource.cpp src/DemoSource.cpp src/RemotePlay.cpp src/Moonlight.cpp src/Gfn.cpp src/Xcloud.cpp src/DualSense.cpp src/Libretro.cpp src/RetroRemote.cpp src/Achievements.cpp src/RetroGl.cpp src/Subtitles.cpp src/ContentProbe.cpp src/Recorder.cpp src/ScreenCast.cpp src/PulseDevices.cpp src/AudioMeter.cpp src/StartMusic.cpp src/HidInput.cpp src/LightGun.cpp)
 target_include_directories(veyamux_media PUBLIC src)
 # PipeWire (window/screen source): headers only, libpipewire-0.3 is loaded from the system at run time
 pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
@@ -201,7 +212,7 @@ endif()
 # ---- Application (Qt 6 / QML) ----
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Qml Quick Widgets Svg Network DBus)
 qt_standard_project_setup()
-qt_add_executable(veyamux src/DisplayIdleInhibitor.cpp src/VfgAmpereCapability.cpp src/PlayerBridgeNvidia.cpp src/main.cpp src/PlayerBridge.cpp src/PlayerBridgeRemotePlay.cpp src/PlayerBridgeMoonlight.cpp src/PlayerBridgeGfn.cpp src/GfnAddon.cpp src/GfnAddon.h src/PlayerBridgeXcloud.cpp src/BrowserAddon.cpp src/BrowserAddon.h src/PlayerBridgeSetup.cpp src/PlayerBridgeUpdate.cpp src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridge.h src/VideoItem.cpp src/VideoItem.h src/LiveVulkan.cpp src/LiveVulkan.h src/LosslessScaling.cpp src/ObsStream.cpp src/LosslessScaling.h src/LsfgInstall.cpp src/LsfgInstall.h src/Download.cpp src/Download.h src/Fsr4Addon.cpp src/Fsr4Addon.h src/DisplayVrr.cpp src/DisplayVrr.h src/FramePacingRepair.h src/SteamShortcut.cpp src/SteamShortcut.h src/Watcher.cpp src/Watcher.h src/ScreenCastPortal.cpp src/ScreenCastPortal.h src/Gamepad.cpp src/Gamepad.h src/Diagnostics.cpp src/Diagnostics.h src/PlayerBridgeDebug.cpp src/PlayerBridgeSignalTest.cpp src/LowLatency.cpp src/LowLatency.h src/ScreenTiming.cpp src/ScreenTiming.h src/PlayerBridgeGames.cpp src/PlayerBridgeSubtitles.cpp src/GameLibrary.cpp src/GameLibrary.h src/MediaLibrary.cpp src/MediaLibrary.h)
+qt_add_executable(veyamux src/DisplayIdleInhibitor.cpp src/VfgAmpereCapability.cpp src/PlayerBridgeNvidia.cpp src/main.cpp src/PlayerBridge.cpp src/PlayerBridgeRemotePlay.cpp src/PlayerBridgeMoonlight.cpp src/PlayerBridgeGfn.cpp src/GfnAddon.cpp src/GfnAddon.h src/PlayerBridgeXcloud.cpp src/PlayerBridgeWeb.cpp src/BrowserAddon.cpp src/BrowserAddon.h src/PlayerBridgeSetup.cpp src/PlayerBridgeUpdate.cpp src/AppUpdate.cpp src/AppUpdate.h src/PlayerBridge.h src/VideoItem.cpp src/VideoItem.h src/LiveVulkan.cpp src/LiveVulkan.h src/LosslessScaling.cpp src/ObsStream.cpp src/LosslessScaling.h src/LsfgInstall.cpp src/LsfgInstall.h src/Download.cpp src/Download.h src/Fsr4Addon.cpp src/Fsr4Addon.h src/DisplayVrr.cpp src/DisplayVrr.h src/FramePacingRepair.h src/SteamShortcut.cpp src/SteamShortcut.h src/Watcher.cpp src/Watcher.h src/ScreenCastPortal.cpp src/ScreenCastPortal.h src/Gamepad.cpp src/Gamepad.h src/Diagnostics.cpp src/Diagnostics.h src/PlayerBridgeDebug.cpp src/PlayerBridgeSignalTest.cpp src/LowLatency.cpp src/LowLatency.h src/ScreenTiming.cpp src/ScreenTiming.h src/PlayerBridgeGames.cpp src/PlayerBridgeSubtitles.cpp src/GameLibrary.cpp src/GameLibrary.h src/MediaLibrary.cpp src/MediaLibrary.h)
 set(VEYAMUX_RELEASE_VERSION "${PROJECT_VERSION}-nvidia" CACHE STRING "Version displayed by the NVIDIA fork")
 if(NOT VEYAMUX_RELEASE_VERSION MATCHES "^[0-9]+([.][0-9]+)*([+-][0-9A-Za-z.-]+)?$")
   message(FATAL_ERROR "Invalid VEYAMUX_RELEASE_VERSION")
@@ -211,7 +222,7 @@ target_compile_definitions(veyamux PRIVATE VEYAMUX_RELEASE_VERSION="${VEYAMUX_RE
 find_program(VEYAMUX_QSB qsb PATHS /usr/lib/qt6/bin /usr/lib/qt6/libexec ${QT6_INSTALL_PREFIX}/bin REQUIRED)
 set(QSB_OUT "${CMAKE_BINARY_DIR}/qsb")
 set(QSB_FILES "")
-foreach(f pq_video hdr_window)
+foreach(f pq_video hdr_window themebg vicebg tint)
   add_custom_command(OUTPUT "${QSB_OUT}/${f}.frag.qsb"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${QSB_OUT}"
     COMMAND "${VEYAMUX_QSB}" --glsl "100 es,120,150" -o "${QSB_OUT}/${f}.frag.qsb" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/qt/${f}.frag"
@@ -221,13 +232,16 @@ foreach(f pq_video hdr_window)
 endforeach()
 qt_add_resources(veyamux "hdrshaders" PREFIX "/" FILES ${QSB_FILES})
 # Xbox Cloud: the browser extension written out for ungoogled-chromium (PlayerBridgeXcloud.cpp)
-qt_add_resources(veyamux "xcloud" PREFIX "/" FILES xcloud/extension/manifest.json xcloud/extension/rules.json xcloud/extension/veyamux.js
+qt_add_resources(veyamux "xcloud" PREFIX "/" FILES xcloud/extension/manifest.json xcloud/extension/rules.json xcloud/extension/veyamux.js xcloud/psn/manifest.json xcloud/psn/rules.json xcloud/psn/psn.js xcloud/web/manifest.json xcloud/web/tabcast.js
   third_party/better-xcloud/better-xcloud.user.js)
+# the start music (8BiTw0LF, "Nexus 3"; Opus 64 kbit/s)
+qt_add_resources(veyamux "music" PREFIX "/" FILES assets/music/nexus3.opus)
+qt_add_resources(veyamux "vice" PREFIX "/" FILES assets/vice/vice-bg.jpg assets/vice/vice-off.jpg assets/vice/vice-signs.png assets/vice/vice-palms0.png assets/vice/vice-palms1.png assets/vice/vice-palms2.png)
 qt_add_resources(veyamux "qml" PREFIX "/" FILES
   qml/qmldir qml/Theme.qml qml/Strings.js qml/Main.qml qml/Menu.qml qml/CaptureDialog.qml qml/RemotePlayDialog.qml qml/Library.qml qml/FrameGenSection.qml qml/ObsSection.qml qml/RecordSection.qml qml/IconButton.qml qml/VSlider.qml qml/Segmented.qml qml/ToggleSwitch.qml
   qml/icons/capture.svg qml/icons/play.svg qml/icons/pause.svg qml/icons/volume.svg qml/icons/mute.svg qml/icons/fullscreen.svg
   qml/icons/exitfs.svg qml/icons/folder.svg qml/icons/sparkles.svg qml/icons/back10.svg qml/icons/fwd10.svg qml/icons/logo.svg
-  qml/icons/picture.svg qml/icons/display.svg qml/icons/record.svg qml/icons/system.svg qml/icons/gamepad.svg qml/icons/download.svg qml/icons/check.svg qml/icons/close.svg qml/icons/waves.svg qml/icons/bug.svg
+  qml/icons/picture.svg qml/icons/display.svg qml/icons/record.svg qml/icons/system.svg qml/icons/gamepad.svg qml/icons/svc-ps.svg qml/icons/svc-moonlight.svg qml/icons/svc-gfn.svg qml/icons/svc-xbox.svg qml/icons/music.svg qml/icons/music-off.svg qml/icons/power.svg qml/icons/download.svg qml/icons/check.svg qml/icons/close.svg qml/icons/waves.svg qml/icons/bug.svg
   qml/icons/home.svg qml/icons/back.svg qml/icons/save.svg qml/icons/restore.svg qml/icons/reset.svg qml/icons/tv.svg qml/icons/plus.svg qml/icons/refresh.svg qml/icons/image.svg qml/icons/trash.svg qml/icons/spinner.svg qml/icons/joystick.svg qml/icons/subtitles.svg qml/icons/audiotrack.svg qml/icons/search.svg qml/icons/trophy.svg
   qml/icons/logo-vice.svg qml/icons/logo-code.svg qml/icons/logo-inferno.svg qml/icons/logo-retro.svg
   qml/fonts/PressStart2P-Regular.ttf qml/fonts/Cinzel-Variable.ttf qml/fonts/Inter-Black.ttf qml/fonts/Inter-SemiBold.ttf
@@ -240,10 +254,14 @@ set_target_properties(VkLayer_veyamux_low_latency PROPERTIES LIBRARY_OUTPUT_DIRE
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 configure_file(src/vklayer/VkLayer_veyamux_low_latency.json.in "${VKLAYER_DIR}/VkLayer_veyamux_low_latency.json" COPYONLY)
 add_dependencies(veyamux VkLayer_veyamux_low_latency)
+option(VEYAMUX_BUNDLE_AFMF "Build afmf-linux and ship it with VeyAmux" ON)
 target_link_libraries(veyamux PRIVATE veyamux_media Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Widgets Qt6::Svg Qt6::Network Qt6::DBus)
 add_dependencies(veyamux veyamux_shaders)
 
 include(GNUInstallDirs)
+if(VEYAMUX_BUNDLE_AFMF)
+  include(cmake/afmf.cmake)
+endif()
 add_executable(veyamux-nvidia-vfg-probe tools/nvidia_vfg_probe.cpp src/VfgAmpereCapability.cpp)
 target_link_libraries(veyamux-nvidia-vfg-probe PRIVATE veyamux_core)
 target_link_options(veyamux-nvidia-vfg-probe PRIVATE "LINKER:--export-dynamic-symbol=vxDeviceGetAttribute")
@@ -253,7 +271,7 @@ install(FILES docs/licenses/RTX30-Broadcast-FrameGen-MIT.txt DESTINATION ${CMAKE
 install(TARGETS veyamux veyamux-nvidia-vfg-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS VkLayer_veyamux_low_latency LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/veyamux/vklayer)
 install(FILES "${VKLAYER_DIR}/VkLayer_veyamux_low_latency.json" DESTINATION ${CMAKE_INSTALL_DATADIR}/veyamux/vklayer)
-install(DIRECTORY "${SPV_DIR}/" DESTINATION ${CMAKE_INSTALL_DATADIR}/veyamux/shaders FILES_MATCHING PATTERN "*.spv")
+install(DIRECTORY "${SPV_DIR}/" DESTINATION ${CMAKE_INSTALL_DATADIR}/veyamux/shaders FILES_MATCHING PATTERN "*.spv" PATTERN "*.fgw")
 install(FILES packaging/veyamux.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES packaging/veyamux.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES packaging/veyamux.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
@@ -270,6 +288,13 @@ target_link_libraries(veyamux-probe-test PRIVATE Threads::Threads)
 add_executable(veyamux-upscale-test src/upscale_test.cpp)
 target_link_libraries(veyamux-upscale-test PRIVATE veyamux_core)
 add_dependencies(veyamux-upscale-test veyamux_shaders)
+# frame generation quality (hold-out PSNR) and speed: FSR 3.1.6, afmf-linux's interpolation and VeyAmux's own
+add_executable(veyamux-fg-test src/fg_test.cpp)
+target_link_libraries(veyamux-fg-test PRIVATE veyamux_core)
+if(TARGET veyamux_abyssal)
+  target_link_libraries(veyamux-fg-test PRIVATE veyamux_abyssal)
+endif()
+add_dependencies(veyamux-fg-test veyamux_shaders)
 add_executable(veyamux-live-test src/live_test.cpp)
 target_link_libraries(veyamux-live-test PRIVATE veyamux_core)
 add_dependencies(veyamux-live-test veyamux_shaders)

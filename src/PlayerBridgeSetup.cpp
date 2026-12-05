@@ -209,7 +209,9 @@ QString PlayerBridge::perfReport() {
     QString fg = "off";
     if (s_.lsfgFg()) fg = QString("Lossless Scaling %1x (lsfg-vk %2, %3)").arg(s_.frameGen == veyamux::FrameGenMode::LsfgFixed3 ? 3 : 2)
                               .arg(lsfg_.layerV2 ? "2" : lsfg_.layerManifest.isEmpty() ? "missing" : "1").arg(translateMessage(lsfgState()));
-    else if (s_.frameGen == veyamux::FrameGenMode::FsrFree) fg = "AMD FSR 3.1.6 2x";
+    else if (s_.frameGen == veyamux::FrameGenMode::FsrFree) fg = "AMD FSR 3.1.6 2x (benchmark reference)";
+    else if (s_.frameGen == veyamux::FrameGenMode::VeyAmux) fg = QString("VeyAmux %1x").arg(s_.fgMult);
+    else if (s_.frameGen == veyamux::FrameGenMode::Afmf) fg = "AFMF";
     else if (s_.frameGen == veyamux::FrameGenMode::NvidiaVfg)
         fg = nvidiaVfgActive() ? L("NVIDIA VFG 2x (active)") : L("NVIDIA VFG 2x (inactive) ") + nvidiaVfgError();
     if (!upError_.isEmpty()) r << L("Upscaler status: ") + upError_;

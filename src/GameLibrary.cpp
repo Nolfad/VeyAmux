@@ -640,9 +640,16 @@ QVariantMap GameLibrary::itemFor(const Entry& e) const {
 QVariantList GameLibrary::recentGames() const {
     QVariantList out;
     const QStringList recent = QSettings().value("games/recent").toStringList();
+    const QVariantMap at = QSettings().value("games/recentAt").toMap();
     std::lock_guard l(m_);
     for (const auto& p : recent) {
-        for (const auto& e : entries_) if (e.path == p) { out << itemFor(e); break; }
+        for (const auto& e : entries_)
+            if (e.path == p) {
+                QVariantMap m = itemFor(e);
+                m.insert("at", at.value(QString::fromUtf8(p.toUtf8().toHex())).toLongLong());
+                out << m;
+                break;
+            }
         if (out.size() >= 6) break;
     }
     return out;
@@ -782,6 +789,12 @@ void GameLibrary::play(const QString& path, bool resume) {
     recent.prepend(path);
     while (recent.size() > 12) recent.removeLast();
     QSettings().setValue("games/recent", recent);
+    // when (the start screen puts them in one row with the Remote Play streams, newest first)
+    QVariantMap at = QSettings().value("games/recentAt").toMap();
+    at.insert(QString::fromUtf8(path.toUtf8().toHex()), QDateTime::currentMSecsSinceEpoch());
+    for (auto it = at.begin(); it != at.end();)
+        it = recent.contains(QString::fromUtf8(QByteArray::fromHex(it.key().toLatin1()))) ? std::next(it) : at.erase(it);
+    QSettings().setValue("games/recentAt", at);
     QString err;
     const QString core = coreFor(sys, err, false);
     if (!core.isEmpty() && coreAssets(sys, err, false)) { emit launch(core, path, title, sys, resume); emit changed(); return; }

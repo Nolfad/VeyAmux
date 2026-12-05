@@ -18,6 +18,12 @@ extern "C" {
 #include <openssl/x509.h>
 #include <opus/opus_multistream.h>
 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -236,6 +242,7 @@ void parseInfo(const std::string& xml, Host& h) {
     h.codecSupport = std::atoi(tag(xml, "ServerCodecModeSupport").c_str());
     h.currentGame = std::atoi(tag(xml, "currentgame").c_str());
     h.maxLumaPixelsHevc = std::atoi(tag(xml, "MaxLumaPixelsHEVC").c_str());
+    if (const std::string m = tag(xml, "mac"); m.size() == 17 && m != "00:00:00:00:00:00") h.mac = m;
 }
 
 } // namespace
@@ -273,6 +280,45 @@ Identity makeIdentity() {
 }
 
 void setIdentity(const Identity& id) { std::lock_guard l(g_idM); g_id = id; }
+
+bool wakeOnLan(const Host& host, std::string& error) {
+    unsigned m[6];
+    if (host.mac.size() != 17 || std::sscanf(host.mac.c_str(), "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
+        error = "The PC's network address is not known: connect to it once while it is on";
+        return false;
+    }
+    uint8_t pkt[102];
+    std::memset(pkt, 0xff, 6);
+    for (int i = 0; i < 16; ++i) for (int j = 0; j < 6; ++j) pkt[6 + i * 6 + j] = uint8_t(m[j]);
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { error = "Wake-on-LAN: no network"; return false; }
+    const int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof yes);
+    std::vector<in_addr> targets;
+    in_addr bc{};
+    bc.s_addr = INADDR_BROADCAST;
+    targets.push_back(bc);
+    // its own address too (another subnet, or a router that forwards it)
+    addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    if (::getaddrinfo(host.address.c_str(), nullptr, &hints, &res) == 0 && res) {
+        targets.push_back(reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr);
+        ::freeaddrinfo(res);
+    }
+    int sent = 0;
+    for (const in_addr& a : targets)
+        for (int port : {9, 7, 47998, 47999, 48000, 48002, 48010}) {
+            sockaddr_in to{};
+            to.sin_family = AF_INET;
+            to.sin_port = htons(uint16_t(port));
+            to.sin_addr = a;
+            if (::sendto(fd, pkt, sizeof pkt, 0, reinterpret_cast<sockaddr*>(&to), sizeof to) == ssize_t(sizeof pkt)) ++sent;
+        }
+    ::close(fd);
+    std::fprintf(stderr, "Moonlight: Wake-on-LAN sent (%d packets)\n", sent);
+    if (!sent) { error = "Wake-on-LAN: the packet could not be sent"; return false; }
+    return true;
+}
 
 bool serverInfo(const std::string& address, Host& host, std::string& error) {
     Host h = host;
@@ -388,6 +434,12 @@ bool apps(const Host& host, std::vector<App>& out, std::string& error) {
         a.hdr = tag(app, "IsHdrSupported") == "1";
         if (a.id) out.push_back(a);
     }
+    return true;
+}
+
+bool appAsset(const Host& host, int appId, std::string& png, std::string& error) {
+    if (!request(host, true, "appasset", "appid=" + std::to_string(appId) + "&AssetType=2&AssetIdx=0", 10000, png, error)) return false;
+    if (png.size() < 8 || png.compare(0, 4, "\x89PNG") != 0) { error = "No box art"; png.clear(); return false; }
     return true;
 }
 
